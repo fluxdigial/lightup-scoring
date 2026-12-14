@@ -76,6 +76,17 @@ const audit = async (db: D1Database, actor: string, action: string, targetType: 
 };
 
 app.get('/api/health', c => c.json({ ok: true, app: c.env.APP_NAME || 'LIGHT UP Scoring' }));
+app.get('/api/round-mode', requireRole('any'), async c => {
+  const row = await c.env.DB.prepare("SELECT value FROM app_settings WHERE key='active_round'").first<any>();
+  return c.json({ activeRound: row?.value === 'final' ? 'final' : 'preliminary' });
+});
+app.put('/api/round-mode', requireRole('admin'), async c => {
+  const b = await c.req.json<any>(); const activeRound = String(b.activeRound || '');
+  if (!['preliminary', 'final'].includes(activeRound)) return fail(c, 'Chế độ vòng thi không hợp lệ.');
+  await c.env.DB.prepare("INSERT INTO app_settings(key,value,updated_at) VALUES('active_round',?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP").bind(activeRound).run();
+  await audit(c.env.DB, current(c)!.id, 'set_active_round', 'setting', 'active_round', { activeRound });
+  return c.json({ ok: true, activeRound });
+});
 app.post('/api/setup/admin', async c => {
     const configuredSecret = c.env.SETUP_SECRET;
   const suppliedSecret = c.req.header('x-setup-secret');
@@ -135,20 +146,49 @@ app.get('/api/reference', requireRole('any'), async c => {
 });
 app.get('/api/entries', requireRole('any'), async c => {
   const u = current(c)!;
-  const sql = u.role === 'admin'
-    ? `SELECT e.*,c.name category_name,r.name round_name FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id ORDER BY e.entry_code`
-    : `SELECT e.*,c.name category_name,r.name round_name,COALESCE(s.status,'not_started') score_status,s.total_score my_score,s.submitted_at my_submitted_at FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id JOIN assignments a ON a.entry_id=e.id LEFT JOIN submissions s ON s.entry_id=e.id AND s.judge_id=a.judge_id WHERE a.judge_id=? AND e.status='active' ORDER BY e.entry_code`;
-  const result = u.role === 'admin' ? await c.env.DB.prepare(sql).all() : await c.env.DB.prepare(sql).bind(u.id).all();
-  const hide = ({ penalty, source_entry_id, ...rest }: any) => rest;
-  return c.json(u.role === 'admin' ? result.results : result.results.map(hide));
+  if (u.role === 'admin') {
+    const result = await c.env.DB.prepare('SELECT e.*,c.name category_name,r.name round_name FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id ORDER BY e.entry_code').all();
+    return c.json(result.results);
+  }
+  const mode = await c.env.DB.prepare("SELECT value FROM app_settings WHERE key='active_round'").first<any>();
+  const activeRound = mode?.value === 'final' ? 'final' : 'preliminary';
+  const result = await c.env.DB.prepare(`SELECT e.*,c.name category_name,r.name round_name,
+    COALESCE(s.status,'not_started') score_status,s.total_score my_score,s.submitted_at my_submitted_at,
+    CASE WHEN a.id IS NULL THEN 0 ELSE 1 END assigned,
+    CASE WHEN EXISTS(SELECT 1 FROM entries f WHERE f.source_entry_id=e.id AND f.round_id='final') THEN 1 ELSE 0 END round_locked
+    FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id
+    LEFT JOIN assignments a ON a.entry_id=e.id AND a.judge_id=?
+    LEFT JOIN submissions s ON s.entry_id=e.id AND s.judge_id=?
+    WHERE e.status='active' AND e.round_id=? ORDER BY e.entry_code`).bind(u.id, u.id, activeRound).all<any>();
+  const hide = ({ penalty, source_entry_id, ...rest }: any) => ({ ...rest, can_score: Number(rest.assigned) === 1 && Number(rest.round_locked) !== 1 });
+  return c.json(result.results.map(hide));
+});
+app.get('/api/judge/history', requireRole('judge'), async c => {
+  const u = current(c)!;
+  const mode = await c.env.DB.prepare("SELECT value FROM app_settings WHERE key='active_round'").first<any>();
+  const activeRound = mode?.value === 'final' ? 'final' : 'preliminary';
+  const result = await c.env.DB.prepare(`SELECT e.id,e.entry_code,e.title,e.contestant_name,e.school,e.category_id,e.round_id,e.level,e.video_url,e.status,e.board,
+    cat.name category_name,r.name round_name,s.status score_status,s.total_score my_score,s.submitted_at my_submitted_at,
+    CASE WHEN EXISTS(SELECT 1 FROM entries f WHERE f.source_entry_id=e.id AND f.round_id='final') THEN 1 ELSE 0 END round_locked,
+    1 assigned,0 can_score
+    FROM entries e JOIN categories cat ON cat.id=e.category_id JOIN rounds r ON r.id=e.round_id
+    JOIN assignments a ON a.entry_id=e.id AND a.judge_id=?
+    JOIN submissions s ON s.entry_id=e.id AND s.judge_id=a.judge_id AND s.status='submitted'
+    WHERE e.round_id=? ORDER BY s.submitted_at DESC`).bind(u.id, activeRound).all();
+  return c.json(result.results);
 });
 app.get('/api/entries/:id/criteria', requireRole('any'), async c => {
   const e = await c.env.DB.prepare('SELECT * FROM entries WHERE id=?').bind(c.req.param('id')).first<any>();
   if (!e) return fail(c, 'Không tìm thấy tiết mục.', 404);
   const u = current(c)!;
+  let assigned = false; let activeRound = 'preliminary';
   if (u.role === 'judge') {
-    const a = await c.env.DB.prepare('SELECT id FROM assignments WHERE judge_id=? AND entry_id=?').bind(u.id, e.id).first();
-    if (!a) return fail(c, 'Tiết mục chưa được phân công cho bạn.', 403);
+    const [a, mode] = await Promise.all([
+      c.env.DB.prepare('SELECT id FROM assignments WHERE judge_id=? AND entry_id=?').bind(u.id, e.id).first(),
+      c.env.DB.prepare("SELECT value FROM app_settings WHERE key='active_round'").first<any>()
+    ]);
+    assigned = !!a; activeRound = mode?.value === 'final' ? 'final' : 'preliminary';
+    if (!assigned && e.round_id !== activeRound) return fail(c, 'Bạn không có quyền xem tiết mục ngoài vòng thi đang được kích hoạt.', 403);
   }
   const [criteria, submission] = await Promise.all([
     c.env.DB.prepare('SELECT * FROM criteria WHERE category_id=? AND round_id=? ORDER BY sort_order').bind(e.category_id, e.round_id).all(),
@@ -157,7 +197,9 @@ app.get('/api/entries/:id/criteria', requireRole('any'), async c => {
   let details: any[] = [];
   if (submission) { const d = await c.env.DB.prepare('SELECT criterion_id,score FROM score_details WHERE submission_id=?').bind(submission.id).all(); details = d.results as any[]; }
   const { penalty: _p, source_entry_id: _s, ...entryPublic } = e;
-  return c.json({ entry: u.role === 'admin' ? e : entryPublic, criteria: criteria.results, submission: submission ? { ...submission, details } : null });
+  const roundLocked = u.role === 'judge' ? !!(await c.env.DB.prepare("SELECT 1 AS locked FROM entries WHERE source_entry_id=? AND round_id='final' LIMIT 1").bind(e.id).first()) : false;
+  const canScore = assigned && e.round_id === activeRound && !roundLocked;
+  return c.json({ entry: u.role === 'admin' ? e : { ...entryPublic, round_locked: roundLocked, assigned, can_score: canScore }, canScore: u.role === 'judge' && canScore, criteria: criteria.results, submission: submission ? { ...submission, details } : null });
 });
 const BOARDS = ['A', 'B', 'C'];
 const normBoard = (value: unknown, level: unknown): string => {
@@ -332,8 +374,12 @@ app.delete('/api/assignments/:id', requireRole('admin'), async c => {
 app.get('/api/assignments', requireRole('admin'), async c => { const r = await c.env.DB.prepare('SELECT a.id,a.judge_id,a.entry_id,u.display_name judge_name,u.active judge_active,e.entry_code,e.title FROM assignments a JOIN users u ON u.id=a.judge_id JOIN entries e ON e.id=a.entry_id ORDER BY e.entry_code,u.display_name').all(); return c.json(r.results); });
 app.post('/api/submissions/:entryId', requireRole('judge'), async c => {
   const u = current(c)!; const entryId = c.req.param('entryId'); const b = await c.req.json<any>();
-  const assignment = await c.env.DB.prepare("SELECT e.category_id,e.round_id FROM assignments a JOIN entries e ON e.id=a.entry_id WHERE a.judge_id=? AND a.entry_id=? AND e.status='active'").bind(u.id, entryId).first<any>();
+  const assignment = await c.env.DB.prepare("SELECT e.category_id,e.round_id,EXISTS(SELECT 1 FROM entries f WHERE f.source_entry_id=e.id AND f.round_id='final') AS round_locked FROM assignments a JOIN entries e ON e.id=a.entry_id WHERE a.judge_id=? AND a.entry_id=? AND e.status='active'").bind(u.id, entryId).first<any>();
   if (!assignment) return fail(c, 'Bạn chưa được phân công tiết mục này.', 403);
+  const mode = await c.env.DB.prepare("SELECT value FROM app_settings WHERE key='active_round'").first<any>();
+  const activeRound = mode?.value === 'final' ? 'final' : 'preliminary';
+  if (assignment.round_id !== activeRound) return fail(c, 'Vòng thi này hiện không được Admin kích hoạt. Bạn chỉ có thể xem dữ liệu.', 403);
+  if (Number(assignment.round_locked) === 1) return fail(c, 'Thí sinh đã được Admin chuyển vào vòng Chung kết. Lượt chấm Sơ loại chỉ còn quyền xem.', 403);
   const existing = await c.env.DB.prepare('SELECT id,status FROM submissions WHERE judge_id=? AND entry_id=?').bind(u.id, entryId).first<any>();
   if (existing?.status === 'submitted') return fail(c, 'Phiếu đã nộp và đang bị khóa.', 409);
   const criteria = await c.env.DB.prepare('SELECT id,max_score FROM criteria WHERE category_id=? AND round_id=? ORDER BY sort_order').bind(assignment.category_id, assignment.round_id).all<any>();
@@ -393,7 +439,6 @@ app.post('/api/entries/promote', requireRole('admin'), async c => {
   const b = await c.req.json<any>();
   const ids: string[] = Array.isArray(b.entryIds) ? Array.from(new Set(b.entryIds.map(String))) : [];
   if (ids.length < 1 || ids.length > 100) return fail(c, 'Chọn từ 1 đến 100 tiết mục để đưa vào chung kết.');
-  const keepJudges = b.keepJudges !== false;
   const marks = ids.map(() => '?').join(',');
   const src = await c.env.DB.prepare(`SELECT * FROM entries WHERE id IN (${marks})`).bind(...ids).all<any>();
   if (src.results.length !== ids.length) return fail(c, 'Có tiết mục không tồn tại.', 404);
@@ -411,17 +456,16 @@ app.post('/api/entries/promote', requireRole('admin'), async c => {
     codes.add(code); const nid = uid(); created.push({ id: nid, code });
     statements.push(c.env.DB.prepare("INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty,source_entry_id) VALUES(?,?,?,?,?,?,'final',?,?,?,0,?)")
       .bind(nid, code, e.title, e.contestant_name, e.school, e.category_id, e.level, e.video_url, e.board, e.id));
-    if (keepJudges) statements.push(c.env.DB.prepare("INSERT OR IGNORE INTO assignments(id,judge_id,entry_id) SELECT lower(hex(randomblob(16))),a.judge_id,? FROM assignments a JOIN users u ON u.id=a.judge_id WHERE a.entry_id=? AND u.active=1").bind(nid, e.id));
   }
   try { await c.env.DB.batch(statements); } catch { return fail(c, 'Không thể tạo tiết mục chung kết. Hãy tải lại trang và thử lại.', 409); }
-  await audit(c.env.DB, current(c)!.id, 'promote_entries', 'entries', 'bulk', { count: created.length, keepJudges, codes: created.map(x => x.code) });
+  await audit(c.env.DB, current(c)!.id, 'promote_entries', 'entries', 'bulk', { count: created.length, codes: created.map(x => x.code), judgesReassigned: false });
   return c.json({ ok: true, promoted: created.length }, 201);
 });
 app.get('/api/ranking', requireRole('admin'), async c => {
   const db = c.env.DB;
   const [ents, asg, subs, dets] = await Promise.all([
     db.prepare("SELECT e.id,e.entry_code,e.title,e.contestant_name,e.school,e.status,e.board,e.penalty,e.category_id,e.round_id,e.source_entry_id,c.name category_name,r.name round_name FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id WHERE e.status='active'").all<any>(),
-    db.prepare('SELECT entry_id,COUNT(DISTINCT judge_id) n FROM assignments GROUP BY entry_id').all<any>(),
+    db.prepare('SELECT a.entry_id,COUNT(DISTINCT a.judge_id) n FROM assignments a JOIN users u ON u.id=a.judge_id WHERE u.active=1 AND u.role=\'judge\' GROUP BY a.entry_id').all<any>(),
     db.prepare("SELECT s.id,s.entry_id,s.total_score FROM submissions s JOIN assignments a ON a.entry_id=s.entry_id AND a.judge_id=s.judge_id WHERE s.status='submitted'").all<any>(),
     db.prepare("SELECT d.submission_id,d.score,cr.sort_order FROM score_details d JOIN criteria cr ON cr.id=d.criterion_id JOIN submissions s ON s.id=d.submission_id WHERE s.status='submitted' AND cr.sort_order<=3").all<any>()
   ]);
@@ -437,7 +481,7 @@ app.get('/api/ranking', requireRole('admin'), async c => {
     const penalty = Number(e.penalty || 0); const raw = mean === null ? null : round2(mean);
     return { ...e, penalty, assigned_count: assignedCount, submitted_count: submittedCount, trimmed: mine.length - used.length,
       raw_average: raw, average_score: raw === null ? null : round2(raw - penalty), tiebreak: tb.slice(0, e.category_id === 'dance' ? 3 : 2),
-      official: assignedCount > 0 && assignedCount === submittedCount, rank: null, rank_board: null, tie: false, tie_board: false };
+      official: submittedCount >= 3, rank: null, rank_board: null, tie: false, tie_board: false };
   });
   // Thể lệ III.5.3: bằng điểm thì xét lần lượt tiêu chí phân định (Hát: phát âm, nhạc cảm; Nhảy: kỹ thuật, cảm nhạc, sáng tạo).
   const cmp = (a: any, b: any) => { const d = Number(b.average_score) - Number(a.average_score); if (d) return d; for (let i = 0; i < a.tiebreak.length; i++) { const t = b.tiebreak[i] - a.tiebreak[i]; if (t) return t; } return 0; };
@@ -481,7 +525,7 @@ app.get('/api/audit', requireRole('admin'), async c => {
       case 'update_entry': return `Cập nhật thông tin tiết mục ${entryText(a.target_id)}.`;
       case 'import_entries': return `Nhập ${d.count ?? 0} tiết mục từ file CSV.`;
       case 'create_judge': return `Tạo tài khoản giám khảo ${d.displayName || ''} (tên đăng nhập: ${d.username || ''}).`;
-      case 'promote_entries': return `Đưa ${d.count ?? 0} tiết mục vào vòng chung kết${d.keepJudges ? ' (giữ nguyên giám khảo đã phân công)' : ''}.`;
+      case 'promote_entries': return `Đưa ${d.count ?? 0} tiết mục vào vòng chung kết (chưa phân công giám khảo).`;
       case 'update_judge': return `Cập nhật tài khoản giám khảo ${d.displayName || userText(a.target_id)} (tên đăng nhập: ${d.username || ''})${d.passwordReset ? ', có đặt lại mật khẩu' : ''}.`;
       case 'delete_judge': return `Xóa tài khoản giám khảo ${d.displayName || ''} (tên đăng nhập: ${d.username || ''}).`;
       case 'delete_entry': return `Xóa tiết mục ${d.entryCode || ''} · ${d.title || ''} (thí sinh/nhóm: ${d.contestantName || ''}).`;
