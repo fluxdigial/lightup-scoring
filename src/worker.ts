@@ -139,7 +139,8 @@ app.get('/api/entries', requireRole('any'), async c => {
     ? `SELECT e.*,c.name category_name,r.name round_name FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id ORDER BY e.entry_code`
     : `SELECT e.*,c.name category_name,r.name round_name,COALESCE(s.status,'not_started') score_status,s.total_score my_score,s.submitted_at my_submitted_at FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id JOIN assignments a ON a.entry_id=e.id LEFT JOIN submissions s ON s.entry_id=e.id AND s.judge_id=a.judge_id WHERE a.judge_id=? AND e.status='active' ORDER BY e.entry_code`;
   const result = u.role === 'admin' ? await c.env.DB.prepare(sql).all() : await c.env.DB.prepare(sql).bind(u.id).all();
-  return c.json(result.results);
+  const hide = ({ penalty, source_entry_id, ...rest }: any) => rest;
+  return c.json(u.role === 'admin' ? result.results : result.results.map(hide));
 });
 app.get('/api/entries/:id/criteria', requireRole('any'), async c => {
   const e = await c.env.DB.prepare('SELECT * FROM entries WHERE id=?').bind(c.req.param('id')).first<any>();
@@ -155,8 +156,23 @@ app.get('/api/entries/:id/criteria', requireRole('any'), async c => {
   ]);
   let details: any[] = [];
   if (submission) { const d = await c.env.DB.prepare('SELECT criterion_id,score FROM score_details WHERE submission_id=?').bind(submission.id).all(); details = d.results as any[]; }
-  return c.json({ entry: e, criteria: criteria.results, submission: submission ? { ...submission, details } : null });
+  const { penalty: _p, source_entry_id: _s, ...entryPublic } = e;
+  return c.json({ entry: u.role === 'admin' ? e : entryPublic, criteria: criteria.results, submission: submission ? { ...submission, details } : null });
 });
+const BOARDS = ['A', 'B', 'C'];
+const normBoard = (value: unknown, level: unknown): string => {
+  const flat = (x: unknown) => String(x ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase().trim();
+  const v = flat(value); const m = v.match(/^(?:bang\s*)?([abc])$/) || v.match(/bang\s*([abc])\b/);
+  if (m) return m[1].toUpperCase();
+  const t = `${v} ${flat(level)}`;
+  if (/thcs|trung hoc co so|co so/.test(t)) return 'B';
+  if (/thpt|pho thong/.test(t)) return 'C';
+  if (/tieu hoc|tieu|(^|\s)th(\s|$)/.test(t)) return 'A';
+  return '';
+};
+const round2 = (x: number) => Math.round((x + Number.EPSILON) * 100) / 100;
+const INPUT_ERRORS = ['Link video', 'bảng thi', 'Điểm trừ'];
+const isInputError = (err: any) => INPUT_ERRORS.some(k => String(err?.message || '').includes(k));
 async function validateEntry(db: D1Database, b: any) {
   const entryCode = String(b.entryCode || '').trim().toUpperCase();
   const title = String(b.title || '').trim();
@@ -166,36 +182,42 @@ async function validateEntry(db: D1Database, b: any) {
   const videoUrl = validDriveUrl(b.videoUrl);
   if (!entryCode || !title || !contestantName || !['singing', 'dance'].includes(categoryId) || !['preliminary', 'final'].includes(roundId)) throw new Error('Thiếu hoặc sai thông tin bắt buộc.');
   if (videoUrl === null) throw new Error('Link video phải là đường dẫn Google Drive hoặc YouTube hợp lệ.');
-  return { entryCode, title, contestantName, school: String(b.school || '').trim(), categoryId, roundId, level: String(b.level || '').trim(), videoUrl };
+  const board = normBoard(b.board, b.level);
+  if (!BOARDS.includes(board)) throw new Error('Chưa xác định được bảng thi. Hãy chọn Bảng A (Tiểu học), B (THCS) hoặc C (THPT).');
+  let penalty: number | null = null;
+  if (b.penalty !== undefined && b.penalty !== null && b.penalty !== '') { penalty = Number(b.penalty); if (!Number.isFinite(penalty) || penalty < 0 || penalty > 5) throw new Error('Điểm trừ vượt thời lượng phải từ 0 đến 5.'); }
+  return { entryCode, title, contestantName, school: String(b.school || '').trim(), categoryId, roundId, level: String(b.level || '').trim(), videoUrl, board, penalty };
 }
 app.post('/api/entries', requireRole('admin'), async c => {
   const b = await c.req.json<any>();
   try {
     const e = await validateEntry(c.env.DB, b); const id = uid();
-    await c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url) VALUES(?,?,?,?,?,?,?,?,?)')
-      .bind(id, e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl).run();
+    await c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(id, e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0).run();
     await audit(c.env.DB, current(c)!.id, 'create_entry', 'entry', id, { entryCode: e.entryCode });
     return c.json({ id, ok: true }, 201);
-  } catch (err: any) { return fail(c, err.message?.includes('Link video') ? err.message : 'Không thể lưu. Kiểm tra mã tiết mục có bị trùng không.'); }
+  } catch (err: any) { return fail(c, isInputError(err) ? err.message : 'Không thể lưu. Kiểm tra mã tiết mục có bị trùng không.'); }
 });
 app.put('/api/entries/:id', requireRole('admin'), async c => {
   const b = await c.req.json<any>();
   try {
     const e = await validateEntry(c.env.DB, b);
-    const existing = await c.env.DB.prepare('SELECT category_id,round_id FROM entries WHERE id=?').bind(c.req.param('id')).first<any>();
+    const existing = await c.env.DB.prepare('SELECT category_id,round_id,penalty FROM entries WHERE id=?').bind(c.req.param('id')).first<any>();
     if (!existing) return fail(c, 'Không tìm thấy tiết mục.', 404);
     const hasScores = await c.env.DB.prepare('SELECT id FROM submissions WHERE entry_id=? LIMIT 1').bind(c.req.param('id')).first();
     if (hasScores && (existing.category_id !== e.categoryId || existing.round_id !== e.roundId)) return fail(c, 'Không thể đổi hạng mục hoặc vòng thi sau khi đã phát sinh phiếu chấm.');
-    await c.env.DB.prepare('UPDATE entries SET entry_code=?,title=?,contestant_name=?,school=?,category_id=?,round_id=?,level=?,video_url=?,status=? WHERE id=?')
-      .bind(e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, b.status === 'withdrawn' ? 'withdrawn' : 'active', c.req.param('id')).run();
+    await c.env.DB.prepare('UPDATE entries SET entry_code=?,title=?,contestant_name=?,school=?,category_id=?,round_id=?,level=?,video_url=?,board=?,penalty=?,status=? WHERE id=?')
+      .bind(e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? Number(existing.penalty || 0), b.status === 'withdrawn' ? 'withdrawn' : 'active', c.req.param('id')).run();
     await audit(c.env.DB, current(c)!.id, 'update_entry', 'entry', c.req.param('id'), { entryCode: e.entryCode });
     return c.json({ ok: true });
-  } catch (err: any) { return fail(c, err.message?.includes('Link video') ? err.message : 'Không thể cập nhật tiết mục.'); }
+  } catch (err: any) { return fail(c, isInputError(err) ? err.message : 'Không thể cập nhật tiết mục.'); }
 });
 app.delete('/api/entries/:id', requireRole('admin'), async c => {
   const id = c.req.param('id');
   const entry = await c.env.DB.prepare('SELECT id,entry_code,title,contestant_name FROM entries WHERE id=?').bind(id).first<any>();
   if (!entry) return fail(c, 'Không tìm thấy thí sinh/tiết mục.', 404);
+  const copy = await c.env.DB.prepare('SELECT id FROM entries WHERE source_entry_id=? LIMIT 1').bind(id).first();
+  if (copy) return fail(c, 'Tiết mục đã được đưa vào vòng chung kết. Hãy xóa bản chung kết trước (nếu chưa có phiếu chấm).', 409);
   const sub = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM submissions WHERE entry_id=?').bind(id).first<any>();
   if (Number(sub?.n) > 0) return fail(c, 'Tiết mục đã có phiếu chấm nên không thể xóa để bảo toàn dữ liệu điểm. Hãy chuyển trạng thái sang “Rút lui”.', 409);
   try {
@@ -216,8 +238,8 @@ app.post('/api/entries/import', requireRole('admin'), async c => {
   const codes = new Set<string>();
   for (const e of validated) { if (codes.has(e.entryCode)) return fail(c, `Mã tiết mục trùng trong file: ${e.entryCode}`); codes.add(e.entryCode); }
   try {
-    const statements = validated.map(e => c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url) VALUES(?,?,?,?,?,?,?,?,?)')
-      .bind(uid(), e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl));
+    const statements = validated.map(e => c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(uid(), e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0));
     await c.env.DB.batch(statements);
     await audit(c.env.DB, current(c)!.id, 'import_entries', 'entries', 'bulk', { count: validated.length });
     return c.json({ ok: true, imported: validated.length }, 201);
@@ -283,15 +305,19 @@ app.post('/api/assignments', requireRole('admin'), async c => {
   } catch { return fail(c, 'Phân công đã tồn tại hoặc dữ liệu không hợp lệ.'); }
 });
 app.post('/api/assignments/bulk', requireRole('admin'), async c => {
-  const b = await c.req.json<any>(); const categoryId = String(b.categoryId || '');
+  const b = await c.req.json<any>(); const categoryId = String(b.categoryId || ''); const roundId = String(b.roundId || '');
   if (categoryId && !['singing', 'dance'].includes(categoryId)) return fail(c, 'Hạng mục không hợp lệ.');
+  if (roundId && !['preliminary', 'final'].includes(roundId)) return fail(c, 'Vòng thi không hợp lệ.');
   try {
     const judge = await c.env.DB.prepare("SELECT id FROM users WHERE id=? AND role='judge' AND active=1").bind(b.judgeId).first();
     if (!judge) return fail(c, 'Giám khảo không hợp lệ hoặc đã bị khóa.');
-    const sql = "INSERT OR IGNORE INTO assignments(id,judge_id,entry_id) SELECT lower(hex(randomblob(16))),?,id FROM entries WHERE status='active'" + (categoryId ? ' AND category_id=?' : '');
-    const res = await c.env.DB.prepare(sql).bind(...(categoryId ? [b.judgeId, categoryId] : [b.judgeId])).run();
+    const args: string[] = [b.judgeId];
+    let sql = "INSERT OR IGNORE INTO assignments(id,judge_id,entry_id) SELECT lower(hex(randomblob(16))),?,id FROM entries WHERE status='active'";
+    if (categoryId) { sql += ' AND category_id=?'; args.push(categoryId); }
+    if (roundId) { sql += ' AND round_id=?'; args.push(roundId); }
+    const res = await c.env.DB.prepare(sql).bind(...args).run();
     const added = Number(res.meta?.changes || 0);
-    await audit(c.env.DB, current(c)!.id, 'assign_judge_bulk', 'user', b.judgeId, { categoryId: categoryId || 'all', added });
+    await audit(c.env.DB, current(c)!.id, 'assign_judge_bulk', 'user', b.judgeId, { categoryId: categoryId || 'all', roundId: roundId || 'all', added });
     return c.json({ ok: true, added }, 201);
   } catch { return fail(c, 'Không thể phân công hàng loạt.'); }
 });
@@ -363,14 +389,67 @@ app.post('/api/submissions/:id/reopen', requireRole('admin'), async c => {
   if (!r.meta.changes) return fail(c, 'Không tìm thấy phiếu đã nộp.', 404);
   await audit(c.env.DB, current(c)!.id, 'reopen', 'submission', c.req.param('id'), { reason }); return c.json({ ok: true });
 });
+app.post('/api/entries/promote', requireRole('admin'), async c => {
+  const b = await c.req.json<any>();
+  const ids: string[] = Array.isArray(b.entryIds) ? Array.from(new Set(b.entryIds.map(String))) : [];
+  if (ids.length < 1 || ids.length > 100) return fail(c, 'Chọn từ 1 đến 100 tiết mục để đưa vào chung kết.');
+  const keepJudges = b.keepJudges !== false;
+  const marks = ids.map(() => '?').join(',');
+  const src = await c.env.DB.prepare(`SELECT * FROM entries WHERE id IN (${marks})`).bind(...ids).all<any>();
+  if (src.results.length !== ids.length) return fail(c, 'Có tiết mục không tồn tại.', 404);
+  for (const e of src.results as any[]) {
+    if (e.round_id !== 'preliminary') return fail(c, `Tiết mục ${e.entry_code} không thuộc vòng sơ loại.`);
+    if (e.status !== 'active') return fail(c, `Tiết mục ${e.entry_code} đã rút lui, không thể đưa vào chung kết.`);
+    if (!BOARDS.includes(e.board)) return fail(c, `Tiết mục ${e.entry_code} chưa có bảng thi. Hãy cập nhật bảng thi trước.`);
+  }
+  const already = await c.env.DB.prepare(`SELECT e.entry_code FROM entries e WHERE e.source_entry_id IN (${marks})`).bind(...ids).all<any>();
+  if (already.results.length) return fail(c, `Đã đưa vào chung kết trước đó: ${(already.results as any[]).map(x => x.entry_code.replace(/-CK\d*$/, '')).join(', ')}.`, 409);
+  const codes = new Set<string>(((await c.env.DB.prepare('SELECT entry_code FROM entries').all<any>()).results as any[]).map(x => x.entry_code));
+  const statements: D1PreparedStatement[] = []; const created: { id: string; code: string }[] = [];
+  for (const e of src.results as any[]) {
+    let code = `${e.entry_code}-CK`; for (let n = 2; codes.has(code); n++) code = `${e.entry_code}-CK${n}`;
+    codes.add(code); const nid = uid(); created.push({ id: nid, code });
+    statements.push(c.env.DB.prepare("INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty,source_entry_id) VALUES(?,?,?,?,?,?,'final',?,?,?,0,?)")
+      .bind(nid, code, e.title, e.contestant_name, e.school, e.category_id, e.level, e.video_url, e.board, e.id));
+    if (keepJudges) statements.push(c.env.DB.prepare("INSERT OR IGNORE INTO assignments(id,judge_id,entry_id) SELECT lower(hex(randomblob(16))),a.judge_id,? FROM assignments a JOIN users u ON u.id=a.judge_id WHERE a.entry_id=? AND u.active=1").bind(nid, e.id));
+  }
+  try { await c.env.DB.batch(statements); } catch { return fail(c, 'Không thể tạo tiết mục chung kết. Hãy tải lại trang và thử lại.', 409); }
+  await audit(c.env.DB, current(c)!.id, 'promote_entries', 'entries', 'bulk', { count: created.length, keepJudges, codes: created.map(x => x.code) });
+  return c.json({ ok: true, promoted: created.length }, 201);
+});
 app.get('/api/ranking', requireRole('admin'), async c => {
-  const r = await c.env.DB.prepare(`SELECT e.id,e.entry_code,e.title,e.contestant_name,e.school,e.status,c.name category_name,r.name round_name,
-    COUNT(DISTINCT a.judge_id) assigned_count,COUNT(DISTINCT CASE WHEN s.status='submitted' THEN s.judge_id END) submitted_count,
-    ROUND(AVG(CASE WHEN s.status='submitted' THEN s.total_score END),2) average_score
-    FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id
-    LEFT JOIN assignments a ON a.entry_id=e.id LEFT JOIN submissions s ON s.entry_id=e.id AND s.judge_id=a.judge_id
-    WHERE e.status='active' GROUP BY e.id ORDER BY c.name,r.name,average_score DESC,e.entry_code`).all();
-  return c.json(r.results.map((x: any) => ({ ...x, official: Number(x.assigned_count) > 0 && Number(x.assigned_count) === Number(x.submitted_count) })));
+  const db = c.env.DB;
+  const [ents, asg, subs, dets] = await Promise.all([
+    db.prepare("SELECT e.id,e.entry_code,e.title,e.contestant_name,e.school,e.status,e.board,e.penalty,e.category_id,e.round_id,e.source_entry_id,c.name category_name,r.name round_name FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id WHERE e.status='active'").all<any>(),
+    db.prepare('SELECT entry_id,COUNT(DISTINCT judge_id) n FROM assignments GROUP BY entry_id').all<any>(),
+    db.prepare("SELECT s.id,s.entry_id,s.total_score FROM submissions s JOIN assignments a ON a.entry_id=s.entry_id AND a.judge_id=s.judge_id WHERE s.status='submitted'").all<any>(),
+    db.prepare("SELECT d.submission_id,d.score,cr.sort_order FROM score_details d JOIN criteria cr ON cr.id=d.criterion_id JOIN submissions s ON s.id=d.submission_id WHERE s.status='submitted' AND cr.sort_order<=3").all<any>()
+  ]);
+  const assigned = new Map<string, number>((asg.results as any[]).map(x => [x.entry_id, Number(x.n)]));
+  const subsBy = new Map<string, any[]>(); for (const x of subs.results as any[]) { if (!subsBy.has(x.entry_id)) subsBy.set(x.entry_id, []); subsBy.get(x.entry_id)!.push(x); }
+  const detBy = new Map<string, Map<number, number>>(); for (const d of dets.results as any[]) { if (!detBy.has(d.submission_id)) detBy.set(d.submission_id, new Map()); detBy.get(d.submission_id)!.set(Number(d.sort_order), Number(d.score)); }
+  // Thể lệ III.5.3: điểm tiết mục = trung bình tổng điểm các giám khảo; từ 5 giám khảo trở lên thì bỏ 1 phiếu cao nhất và 1 phiếu thấp nhất.
+  const rows: any[] = (ents.results as any[]).map(e => {
+    const mine = subsBy.get(e.id) || []; const assignedCount = assigned.get(e.id) || 0; const submittedCount = mine.length;
+    let used = [...mine].sort((a, b) => Number(a.total_score) - Number(b.total_score)); if (used.length >= 5) used = used.slice(1, -1);
+    const mean = used.length ? used.reduce((t, x) => t + Number(x.total_score), 0) / used.length : null;
+    const tb = [1, 2, 3].map(k => used.length ? round2(used.reduce((t, x) => t + (detBy.get(x.id)?.get(k) ?? 0), 0) / used.length) : 0);
+    const penalty = Number(e.penalty || 0); const raw = mean === null ? null : round2(mean);
+    return { ...e, penalty, assigned_count: assignedCount, submitted_count: submittedCount, trimmed: mine.length - used.length,
+      raw_average: raw, average_score: raw === null ? null : round2(raw - penalty), tiebreak: tb.slice(0, e.category_id === 'dance' ? 3 : 2),
+      official: assignedCount > 0 && assignedCount === submittedCount, rank: null, rank_board: null, tie: false, tie_board: false };
+  });
+  // Thể lệ III.5.3: bằng điểm thì xét lần lượt tiêu chí phân định (Hát: phát âm, nhạc cảm; Nhảy: kỹ thuật, cảm nhạc, sáng tạo).
+  const cmp = (a: any, b: any) => { const d = Number(b.average_score) - Number(a.average_score); if (d) return d; for (let i = 0; i < a.tiebreak.length; i++) { const t = b.tiebreak[i] - a.tiebreak[i]; if (t) return t; } return 0; };
+  const assignRanks = (list: any[], rankKey: 'rank' | 'rank_board', tieKey: 'tie' | 'tie_board') => {
+    const sorted = list.filter(x => x.official).sort((a, b) => cmp(a, b) || a.contestant_name.localeCompare(b.contestant_name, 'vi'));
+    sorted.forEach((x, i) => { if (i > 0 && cmp(sorted[i - 1], x) === 0) { x[rankKey] = sorted[i - 1][rankKey]; x[tieKey] = true; sorted[i - 1][tieKey] = true; } else x[rankKey] = i + 1; });
+  };
+  const groupBy = (keyFn: (x: any) => string) => { const m = new Map<string, any[]>(); for (const x of rows) { const k = keyFn(x); if (!m.has(k)) m.set(k, []); m.get(k)!.push(x); } return m; };
+  for (const g of groupBy(x => `${x.category_id}|${x.round_id}`).values()) assignRanks(g, 'rank', 'tie');
+  for (const g of groupBy(x => `${x.category_id}|${x.round_id}|${x.board}`).values()) assignRanks(g, 'rank_board', 'tie_board');
+  rows.sort((a, b) => a.category_name.localeCompare(b.category_name, 'vi') || a.round_name.localeCompare(b.round_name, 'vi') || a.entry_code.localeCompare(b.entry_code, 'vi', { numeric: true }));
+  return c.json(rows);
 });
 app.get('/api/admin/submissions', requireRole('admin'), async c => {
   const r = await c.env.DB.prepare(`SELECT s.*,u.display_name judge_name,e.entry_code,e.title,e.contestant_name FROM submissions s JOIN users u ON u.id=s.judge_id JOIN entries e ON e.id=s.entry_id ORDER BY s.submitted_at DESC`).all();
@@ -402,13 +481,14 @@ app.get('/api/audit', requireRole('admin'), async c => {
       case 'update_entry': return `Cập nhật thông tin tiết mục ${entryText(a.target_id)}.`;
       case 'import_entries': return `Nhập ${d.count ?? 0} tiết mục từ file CSV.`;
       case 'create_judge': return `Tạo tài khoản giám khảo ${d.displayName || ''} (tên đăng nhập: ${d.username || ''}).`;
+      case 'promote_entries': return `Đưa ${d.count ?? 0} tiết mục vào vòng chung kết${d.keepJudges ? ' (giữ nguyên giám khảo đã phân công)' : ''}.`;
       case 'update_judge': return `Cập nhật tài khoản giám khảo ${d.displayName || userText(a.target_id)} (tên đăng nhập: ${d.username || ''})${d.passwordReset ? ', có đặt lại mật khẩu' : ''}.`;
       case 'delete_judge': return `Xóa tài khoản giám khảo ${d.displayName || ''} (tên đăng nhập: ${d.username || ''}).`;
       case 'delete_entry': return `Xóa tiết mục ${d.entryCode || ''} · ${d.title || ''} (thí sinh/nhóm: ${d.contestantName || ''}).`;
       case 'activate_judge': return `Mở khóa tài khoản giám khảo ${userText(a.target_id)}.`;
       case 'deactivate_judge': return `Khóa tài khoản giám khảo ${userText(a.target_id)}${Number(d.pending) > 0 ? ` (còn ${d.pending} tiết mục chưa nộp phiếu)` : ''}.`;
       case 'assign_judge': return `Phân công giám khảo ${userText(d.judgeId)} chấm tiết mục ${entryText(a.target_id)}.`;
-      case 'assign_judge_bulk': return Number(d.added) > 0 ? `Phân công hàng loạt: thêm ${d.added} tiết mục (${scopeText(d.categoryId)}) cho giám khảo ${userText(a.target_id)}.` : `Phân công hàng loạt cho giám khảo ${userText(a.target_id)}: không có tiết mục mới.`;
+      case 'assign_judge_bulk': return Number(d.added) > 0 ? `Phân công hàng loạt: thêm ${d.added} tiết mục (${scopeText(d.categoryId)}${d.roundId === 'final' ? ', vòng Chung kết' : d.roundId === 'preliminary' ? ', vòng Sơ loại' : ''}) cho giám khảo ${userText(a.target_id)}.` : `Phân công hàng loạt cho giám khảo ${userText(a.target_id)}: không có tiết mục mới.`;
       case 'remove_assignment': return `Gỡ phân công giám khảo ${userText(d.judgeId)} khỏi tiết mục ${entryText(a.target_id)}.`;
       case 'submit': { const s = subs.get(a.target_id); return `Giám khảo ${s?.judge_name || a.actor_name} nộp phiếu chấm tiết mục ${s ? `${s.entry_code} · ${s.title}` : 'không xác định'}. Tổng điểm: ${d.total ?? '—'}.`; }
       case 'resubmit_after_reopen': { const s = subs.get(a.target_id); const old = d.previous?.total_score; return `Giám khảo ${s?.judge_name || a.actor_name} nộp lại phiếu chấm tiết mục ${s ? `${s.entry_code} · ${s.title}` : 'không xác định'} sau khi được mở lại. Điểm cũ: ${old ?? '—'} → điểm mới: ${d.total ?? '—'}.`; }
