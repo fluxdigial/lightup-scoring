@@ -1,0 +1,455 @@
+import React, { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import './style.css';
+
+type User = { id: string; username: string; displayName: string; role: 'admin' | 'judge' };
+type Entry = { my_score?: number | null; my_submitted_at?: string | null; id: string; entry_code: string; title: string; contestant_name: string; school: string; category_id: string; round_id: string; category_name: string; round_name: string; level: string; video_url: string; status: string; score_status?: string };
+type Judge = { id: string; username: string; display_name: string; active: number };
+type Criterion = { id: string; name: string; max_score: number; sort_order: number };
+const api = async (path: string, opts: RequestInit = {}): Promise<any> => {
+  const headers = new Headers(opts.headers); if (opts.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const response = await fetch(`/api${path}`, { credentials: 'same-origin', ...opts, headers });
+  const data: any = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || 'Có lỗi xảy ra.');
+  return data;
+};
+const post = (path: string, body: unknown) => api(path, { method: 'POST', body: JSON.stringify(body) });
+const fmt = (v: unknown) => Number(v || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 });
+const csvCell = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+function download(name: string, content: string) {
+  const blob = new Blob(['\ufeff', content], { type: 'text/csv;charset=utf-8' }); const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = name; a.click(); URL.revokeObjectURL(url);
+}
+function parseCSV(text: string, delim = ',') {
+  const rows: string[][] = []; let row: string[] = []; let cell = ''; let quoted = false;
+  const input = text.replace(/^\ufeff/, '');
+  for (let i = 0; i < input.length; i++) { const ch = input[i];
+    if (quoted) { if (ch === '"' && input[i + 1] === '"') { cell += '"'; i++; } else if (ch === '"') quoted = false; else cell += ch; }
+    else if (ch === '"') quoted = true; else if (ch === delim) { row.push(cell); cell = ''; }
+    else if (ch === '\n') { row.push(cell.replace(/\r$/, '')); if (row.some(x => x.trim())) rows.push(row); row = []; cell = ''; }
+    else cell += ch;
+  }
+  row.push(cell.replace(/\r$/, '')); if (row.some(x => x.trim())) rows.push(row); return rows;
+}
+/* ───────── UI primitives ───────── */
+const vnTime = (v?: string | null) => { if (!v) return '—'; const d = new Date(/Z|[+-]\d\d:?\d\d$/.test(v) ? v : v.replace(' ', 'T') + 'Z'); return isNaN(d.getTime()) ? v : d.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour12: false, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); };
+const ICONS: Record<string, string> = {
+  list: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
+  grid: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  users: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8',
+  edit: 'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
+  history: 'M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2',
+  trophy: 'M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0zM17 5h3v2a3 3 0 0 1-3 3M7 5H4v2a3 3 0 0 0 3 3',
+  lock: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4',
+  check: 'M20 6 9 17l-5-5',
+  clock: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 7v5l3 2',
+  search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.3-4.3',
+  logout: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
+  play: 'M6 4l14 8-14 8z',
+  shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10',
+  left: 'M15 18l-6-6 6-6',
+  right: 'M9 18l6-6-6-6',
+  plus: 'M12 5v14M5 12h14',
+  download: 'M12 3v12M7 10l5 5 5-5M5 21h14',
+  upload: 'M12 15V3M7 8l5-5 5 5M5 21h14',
+  eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6',
+  arrow: 'M5 12h14M13 6l6 6-6 6',
+  external: 'M14 3h7v7M10 14 21 3M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5',
+  alert: 'M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0',
+  user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8',
+  bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0',
+  key: 'M21 2l-2 2m-7.6 7.6a5.5 5.5 0 1 1-7.8 7.8 5.5 5.5 0 0 1 7.8-7.8m0 0L15.5 7.5m0 0 3 3L22 7l-3-3'
+};
+const Icon = ({ n, fill = false }: { n: string; fill?: boolean }) => <svg className={fill ? 'icon fill' : 'icon'} viewBox="0 0 24 24" aria-hidden="true"><path d={ICONS[n]} /></svg>;
+const Logo = ({ dark = false }: { dark?: boolean }) => {
+  const [ok, setOk] = useState(true);
+  return ok ? <img className="logo-img" src="/logo.png" alt="Light Up Hà Tĩnh" onError={() => setOk(false)} /> : <span className={dark ? 'logo dark' : 'logo'}><b>Light</b><i>up</i></span>;
+};
+const initials = (name: string) => name.split(/\s+/).filter(Boolean).slice(-2).map(w => w[0]).join('').toUpperCase() || 'LU';
+const catChip = (e: { category_id: string; category_name: string }) => <span className={`chip ${e.category_id === 'singing' ? 'singing' : 'dance'}`}>{e.category_name}</span>;
+function StatusPill({ status }: { status?: string }) {
+  if (status === 'submitted') return <span className="status locked"><Icon n="lock" />Đã nộp</span>;
+  if (status === 'reopened') return <span className="status warn"><Icon n="alert" />Được mở lại</span>;
+  return <span className="status todo"><Icon n="clock" />Chưa chấm</span>;
+}
+function Dialog({ title, intro, onClose, children, wide = false }: { title: string; intro?: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
+  useEffect(() => { const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose(); window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k); }, [onClose]);
+  return <div className="overlay" onClick={onClose}><div className={wide ? 'dialog wide' : 'dialog'} role="dialog" aria-modal="true" aria-label={title} onClick={e => e.stopPropagation()}><h2>{title}</h2>{intro && <p>{intro}</p>}{children}</div></div>;
+}
+function Alert({ kind, children, onClose }: { kind: string; children: ReactNode; onClose?: () => void }) {
+  return <div className={`alert ${kind}`} role={kind === 'error' ? 'alert' : 'status'}><span>{children}</span>{onClose && <button aria-label="Đóng thông báo" onClick={onClose}>×</button>}</div>;
+}
+function ToastItem({ n, onClose, onOpen }: { n: any; onClose: () => void; onOpen: () => void }) {
+  const [hover, setHover] = useState(false); const done = n.type === 'entry_complete';
+  useEffect(() => { if (hover) return; const t = setTimeout(onClose, 8000); return () => clearTimeout(t); }, [hover]);
+  return <div className={done ? 'toast ok' : 'toast'} role="status" onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
+    <button className="toast-body" onClick={() => { onOpen(); onClose(); }}><b>{done ? 'Đã đủ phiếu' : 'Phiếu mới'}</b>{n.message}</button>
+    <button className="toast-x" aria-label="Đóng thông báo" onClick={onClose}>×</button></div>;
+}
+function Bell({ onOpen }: { onOpen: () => void }) {
+  const [items, setItems] = useState<any[]>([]); const [unread, setUnread] = useState(0); const [open, setOpen] = useState(false); const [toasts, setToasts] = useState<any[]>([]);
+  const seen = useRef<Set<string> | null>(null); const lastRefresh = useRef(0);
+  useEffect(() => {
+    let stop = false;
+    const poll = async () => {
+      if (document.visibilityState === 'hidden') return;
+      try {
+        const d = await api('/notifications'); if (stop) return;
+        const fresh = seen.current ? d.items.filter((n: any) => !seen.current!.has(n.id)).slice(0, 3) : [];
+        seen.current = new Set(d.items.map((n: any) => n.id)); setItems(d.items); setUnread(d.unread);
+        if (fresh.length) { setToasts(t => [...t, ...fresh]); if (Date.now() - lastRefresh.current > 30000) { lastRefresh.current = Date.now(); window.dispatchEvent(new Event('lightup-refresh')); } }
+      } catch { /* mất mạng tạm thời: bỏ qua, lần sau thử lại */ }
+    };
+    poll(); const timer = setInterval(poll, 20000); const vis = () => { if (document.visibilityState === 'visible') poll(); };
+    document.addEventListener('visibilitychange', vis);
+    return () => { stop = true; clearInterval(timer); document.removeEventListener('visibilitychange', vis); };
+  }, []);
+  useEffect(() => { document.title = `${unread ? `(${unread}) ` : ''}Light Up Hà Tĩnh 2026 | Hệ thống chấm điểm`; }, [unread]);
+  const markRead = async () => { try { await post('/notifications/read', {}); setUnread(0); setItems(i => i.map(n => ({ ...n, read_at: n.read_at || 'x' }))); } catch { /* bỏ qua */ } };
+  return <div className="notif-wrap">
+    <button className="bell" aria-label={`Thông báo${unread ? `, ${unread} chưa đọc` : ''}`} aria-expanded={open} onClick={() => setOpen(!open)}><Icon n="bell" />{unread > 0 && <span className="badge">{unread > 99 ? '99+' : unread}</span>}</button>
+    {open && <><div className="notif-backdrop" onClick={() => setOpen(false)} /><div className="notif-panel" role="dialog" aria-label="Thông báo">
+      <div className="notif-head"><b>Thông báo</b><button className="link-btn" disabled={!unread} onClick={markRead}>Đánh dấu đã đọc</button></div>
+      <div className="notif-list">{items.map(n => <button key={n.id} className={n.read_at ? 'notif-item' : 'notif-item unread'} onClick={() => { setOpen(false); onOpen(); }}><span className={`dot ${n.type === 'entry_complete' ? 'ok' : ''}`} aria-hidden="true" /><span><span className="msg">{n.message}</span><small>{vnTime(n.created_at)}</small></span></button>)}
+        {!items.length && <div className="empty" style={{ padding: 28 }}>Chưa có thông báo nào.</div>}</div></div></>}
+    <div className="toasts" aria-live="polite">{toasts.map(n => <ToastItem key={n.id} n={n} onClose={() => setToasts(t => t.filter(x => x.id !== n.id))} onOpen={onOpen} />)}</div></div>;
+}
+function Shell({ user, nav, page, setPage, title, subtitle, foot, logout, extra, children }: { user: User; nav: [string, string, string][]; page: string; setPage: (p: string) => void; title: string; subtitle: string; foot: ReactNode; logout: () => void; extra?: ReactNode; children: ReactNode }) {
+  return <div className="shell">
+    <aside className="side"><div className="side-brand"><Logo /><small>FPT School Hà Tĩnh · {user.role === 'admin' ? 'Ban Tổ chức' : 'Giám khảo'}</small></div>
+      <nav className="nav" aria-label="Điều hướng chính">{nav.map(([id, label, icon]) => <button key={id} className={page === id ? 'active' : ''} aria-current={page === id ? 'page' : undefined} onClick={() => setPage(id)}><Icon n={icon} />{label}</button>)}</nav>
+      <div className="side-foot">{foot}</div></aside>
+    <div className="main-col"><header className="topbar"><div><h1>{title}</h1><p>{subtitle}</p></div>
+      <div className="user">{extra}<div className="user-info"><b>{user.displayName}</b><span>{user.role === 'admin' ? 'Admin duy nhất' : 'Giám khảo'}</span></div><span className="avatar" aria-hidden="true">{initials(user.displayName)}</span><button className="btn line sm" onClick={logout}><Icon n="logout" />Đăng xuất</button></div></header>
+      <main className="page">{children}</main>
+      <footer className="page-foot">© 2026 Light Up Hà Tĩnh · Tỉnh đoàn – Hội đồng Đội tỉnh Hà Tĩnh · FPT School Hà Tĩnh</footer></div></div>;
+}
+
+/* ───────── Login ───────── */
+function Login({ onLogin, error }: { onLogin: (e: React.FormEvent<HTMLFormElement>) => void; error: string }) {
+  const [show, setShow] = useState(false);
+  return <main className="login-wrap"><div className="login-card">
+    <section className="login-hero"><div><Logo /></div><div><h1>Hệ thống Chấm điểm &amp; Điều hành Cuộc thi Tài năng Tiếng Anh</h1></div>
+      <p>Nền tảng đánh giá trực tuyến dành riêng cho Hội đồng Giám khảo và Ban Tổ chức Light Up Hà Tĩnh 2026. Do Tỉnh đoàn, Hội đồng Đội tỉnh Hà Tĩnh phối hợp cùng FPT School Hà Tĩnh tổ chức.</p>
+      <div className="hero-meta"><span>Hát &amp; Nhảy tiếng Anh</span><span>Chung kết 09/01/2027</span></div></section>
+    <form className="login-form" onSubmit={onLogin}><span className="pill-soft">Đăng nhập một cổng duy nhất</span><div><h2>Đăng nhập hệ thống</h2><p className="sub">Hệ thống tự động điều hướng theo vai trò tài khoản: Admin vào trang quản trị, Giám khảo vào trang chấm điểm.</p></div>
+      <label className="field"><span>Tên đăng nhập</span><div className="input-icon"><Icon n="user" /><input name="username" autoComplete="username" required /></div></label>
+      <label className="field"><span>Mật khẩu</span><div className="input-icon"><Icon n="key" /><input name="password" type={show ? 'text' : 'password'} autoComplete="current-password" required /><button type="button" className="eye" aria-label={show ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'} onClick={() => setShow(!show)}><Icon n="eye" /></button></div></label>
+      {error && <Alert kind="error">{error}</Alert>}
+      <button className="btn navy block">Đăng nhập hệ thống <Icon n="arrow" /></button>
+      <div className="login-foot"><span>Tài khoản do Ban Tổ chức cấp, không tự đăng ký.</span><b>Hotline 0239 730 0239</b></div></form></div></main>;
+}
+
+/* ───────── App ───────── */
+function App() {
+  const [user, setUser] = useState<User | null>(null); const [page, setPage] = useState('home'); const [error, setError] = useState(''); const [notice, setNotice] = useState('');
+  const [entries, setEntries] = useState<Entry[]>([]); const [selected, setSelected] = useState<Entry | null>(null); const [criteria, setCriteria] = useState<Criterion[]>([]);
+  const [view, setViewState] = useState<'table' | 'grid'>(() => { try { return localStorage.getItem('lu_judge_view') === 'grid' ? 'grid' : 'table'; } catch { return 'table'; } }); const setView = (v: 'table' | 'grid') => { setViewState(v); try { localStorage.setItem('lu_judge_view', v); } catch { /* bỏ qua */ } };
+  const [scores, setScores] = useState<Record<string, string>>({}); const [comment, setComment] = useState(''); const [submission, setSubmission] = useState<any>(null); const [busy, setBusy] = useState(false);
+  useEffect(() => { api('/me').then(d => setUser(d.user)).catch(() => {}); }, []);
+  const loadEntries = async () => { const rows = await api('/entries'); setEntries(rows); };
+  useEffect(() => { if (user) loadEntries().catch(e => setError(e.message)); }, [user]);
+  async function login(e: React.FormEvent<HTMLFormElement>) { e.preventDefault(); setError(''); const f = new FormData(e.currentTarget); try { const d = await post('/login', { username: f.get('username'), password: f.get('password') }); setUser(d.user); setPage(d.user.role === 'admin' ? 'overview' : 'home'); } catch (e: any) { setError(e.message); } }
+  async function logout() { try { await api('/logout', { method: 'POST' }); } finally { setUser(null); setPage('home'); setEntries([]); setSelected(null); setNotice(''); setError(''); } }
+  useEffect(() => { if (user?.role === 'admin' && page === 'home') setPage('overview'); }, [user]);
+  async function openEntry(entry: Entry) { setError(''); try { const d = await api(`/entries/${entry.id}/criteria`); setSelected({ ...entry, ...d.entry }); setCriteria(d.criteria); setSubmission(d.submission); setScores(Object.fromEntries((d.submission?.details || []).map((x: any) => [x.criterion_id, String(x.score)]))); setComment(d.submission?.comment || ''); setPage('score'); window.scrollTo({ top: 0 }); } catch (e: any) { setError(e.message); } }
+  async function submitScore() { if (!selected) return false; setBusy(true); setError(''); try { const d = await post(`/submissions/${selected.id}`, { scores: criteria.map(c => ({ criterionId: c.id, score: Number(scores[c.id]) })), comment }); setNotice(`Đã nộp phiếu ${selected.entry_code}. Tổng điểm: ${fmt(d.total)}/${fmt(criteria.reduce((s, c) => s + c.max_score, 0))}.`); setPage('list'); setSelected(null); await loadEntries(); return true; } catch (e: any) { setError(e.message); return false; } finally { setBusy(false); } }
+  if (!user) return <Login onLogin={login} error={error} />;
+  const alerts = <>{error && <Alert kind="error" onClose={() => setError('')}>{error}</Alert>}{notice && <Alert kind="success" onClose={() => setNotice('')}>{notice}</Alert>}</>;
+  if (user.role === 'admin') {
+    const titles: Record<string, [string, string]> = { overview: ['Tổng quan', 'Quản lý thí sinh, tài khoản giám khảo, điểm số và xếp hạng'], manage: ['Quản lý điểm & Thí sinh', 'Quản lý tiết mục, phân công, mở lại phiếu và nhật ký hoạt động'], ranking: ['Bảng xếp hạng', 'Chỉ công nhận tiết mục đủ phiếu từ mọi giám khảo được phân công'] };
+    const [t, s] = titles[page] || titles.overview;
+    return <Shell user={user} page={page} setPage={setPage} logout={logout} extra={<Bell onOpen={() => setPage('manage')} />} title={`LIGHT UP HÀ TĨNH 2026 — ${t}`} subtitle={s} nav={[['overview', 'Tổng quan', 'grid'], ['manage', 'Quản lý điểm & Thí sinh', 'edit'], ['ranking', 'Bảng xếp hạng', 'trophy']]} foot={<><b>Phát triển bởi P.Tuyển sinh</b>FPT School Hà Tĩnh</>}>{alerts}<Admin page={page} setPage={setPage} entries={entries} refresh={loadEntries} setNotice={setNotice} /></Shell>;
+  }
+  const done = entries.filter(e => e.score_status === 'submitted').length;
+  const titles: Record<string, [string, string]> = { home: ['Tổng quan', 'Cổng chấm điểm Giám khảo'], list: ['Danh sách thí sinh', 'Các tiết mục được Ban Tổ chức phân công'], score: ['Chấm điểm', selected ? `Phiếu chấm chi tiết · ${selected.category_name}` : 'Chọn một tiết mục để chấm'], history: ['Lịch sử chấm điểm', 'Các phiếu bạn đã nộp'] };
+  const [t, s] = titles[page] || titles.home;
+  const goScore = () => { const next = entries.find(e => e.score_status !== 'submitted'); if (selected) setPage('score'); else if (next) openEntry(next); else setPage('list'); };
+  return <Shell user={user} page={page} setPage={p => p === 'score' ? goScore() : setPage(p)} logout={logout} title={`LIGHT UP HÀ TĨNH 2026 — ${t}`} subtitle={s} nav={[['home', 'Tổng quan', 'grid'], ['list', 'Danh sách thí sinh', 'users'], ['score', 'Chấm điểm', 'edit'], ['history', 'Lịch sử chấm điểm', 'history']]} foot={<><b>Tiến độ chấm điểm</b>{done}/{entries.length} phiếu đã nộp<div className="foot-credit"><b>Phát triển bởi P.Tuyển sinh</b>FPT School Hà Tĩnh</div></>}>
+    {alerts}
+    {page === 'score' && selected ? <ScorePage entry={selected} entries={entries} criteria={criteria} scores={scores} setScores={setScores} comment={comment} setComment={setComment} submission={submission} busy={busy} onSubmit={submitScore} openEntry={openEntry} back={() => setPage('list')} />
+      : page === 'score' ? <div className="card"><div className="empty">Chưa chọn tiết mục. <button className="link-btn" onClick={() => setPage('list')}>Mở danh sách thí sinh</button></div></div>
+      : page === 'history' ? <JudgeHistory entries={entries} openEntry={openEntry} user={user} />
+      : page === 'list' ? <JudgeList entries={entries} openEntry={openEntry} view={view} setView={setView} />
+      : <JudgeHome entries={entries} openEntry={openEntry} view={view} setView={setView} />}
+  </Shell>;
+}
+
+/* ───────── Judge ───────── */
+function EntryFilters({ q, setQ, cat, setCat, st, setSt }: any) {
+  return <div className="toolbar"><div className="input-icon"><Icon n="search" /><input aria-label="Tìm tiết mục" placeholder="Tìm theo tên hoặc mã thí sinh..." value={q} onChange={e => setQ(e.target.value)} /></div>
+    <select aria-label="Lọc hạng mục" value={cat} onChange={e => setCat(e.target.value)}><option value="all">Tất cả hạng mục</option><option value="singing">Hát tiếng Anh</option><option value="dance">Nhảy tiếng Anh</option></select>
+    <select aria-label="Lọc trạng thái" value={st} onChange={e => setSt(e.target.value)}><option value="all">Tất cả trạng thái</option><option value="todo">Chưa nộp</option><option value="done">Đã nộp</option></select></div>;
+}
+const useEntryFilter = (entries: Entry[]) => {
+  const [q, setQ] = useState(''); const [cat, setCat] = useState('all'); const [st, setSt] = useState('all');
+  const list = entries.filter(e => (cat === 'all' || e.category_id === cat) && (st === 'all' || (st === 'done' ? e.score_status === 'submitted' : e.score_status !== 'submitted')) && `${e.entry_code} ${e.title} ${e.contestant_name} ${e.school}`.toLowerCase().includes(q.toLowerCase()));
+  return { list, bar: <EntryFilters {...{ q, setQ, cat, setCat, st, setSt }} /> };
+};
+type ViewMode = 'table' | 'grid';
+function ViewToggle({ view, setView }: { view: ViewMode; setView: (v: ViewMode) => void }) {
+  return <div className="view-toggle" role="group" aria-label="Chế độ hiển thị">
+    <button aria-pressed={view === 'table'} className={view === 'table' ? 'active' : ''} onClick={() => setView('table')}><Icon n="list" />Danh sách</button>
+    <button aria-pressed={view === 'grid'} className={view === 'grid' ? 'active' : ''} onClick={() => setView('grid')}><Icon n="grid" />Thẻ</button></div>;
+}
+function JudgeEntries({ entries, openEntry, view, setView, title, subtitle }: { entries: Entry[]; openEntry: (e: Entry) => void; view: ViewMode; setView: (v: ViewMode) => void; title: string; subtitle: string }) {
+  const { list, bar } = useEntryFilter(entries);
+  return <section className="card flush"><div className="card-head"><div><h2>{title}</h2><p>{subtitle}</p></div><ViewToggle view={view} setView={setView} /></div><div className="head-tools">{bar}</div>
+    {view === 'table' ? <div className="table-wrap"><table><thead><tr><th>Mã</th><th>Thí sinh / nhóm</th><th>Trường</th><th>Hạng mục</th><th>Tiết mục</th><th>Trạng thái</th><th className="num">Thao tác</th></tr></thead><tbody>{list.map(e => <tr key={e.id}><td><span className="chip code">{e.entry_code}</span></td><td><b>{e.contestant_name}</b></td><td>{e.school || '—'}</td><td>{catChip(e)}</td><td>{e.title}</td><td><StatusPill status={e.score_status} />{e.score_status === 'submitted' && e.my_score != null && <small>{fmt(e.my_score)} điểm</small>}</td><td className="num"><button className={e.score_status === 'submitted' ? 'btn line sm' : 'btn primary sm'} onClick={() => openEntry(e)}>{e.score_status === 'submitted' ? 'Xem lại' : 'Chấm điểm'}</button></td></tr>)}</tbody></table></div>
+      : <div className="entry-grid" style={{ padding: '14px 22px 22px' }}>{list.map(e => { const sub = e.score_status === 'submitted'; return <article className="entry-card" key={e.id}>
+        <div className="row"><span className="chip code">{e.entry_code}</span><StatusPill status={e.score_status} /></div>
+        <div><h3>{e.contestant_name}</h3><div className="school">{e.school || 'Chưa cập nhật trường'}</div></div>
+        <div className="chips">{catChip(e)}<span className="chip round">{e.round_name}</span></div><div className="piece">Tiết mục: {e.title}</div>
+        <div className="foot">{sub ? <span className="total">{fmt(e.my_score)} điểm</span> : <span className="hint">Chưa có điểm</span>}<button className={sub ? 'btn line sm' : 'btn primary sm'} onClick={() => openEntry(e)}>{sub ? 'Xem chi tiết' : 'Chấm điểm'}</button></div></article>; })}</div>}
+    {!list.length && <div className="empty">Không có tiết mục phù hợp.</div>}</section>;
+}
+function JudgeHome({ entries, openEntry, view, setView }: { entries: Entry[]; openEntry: (e: Entry) => void; view: ViewMode; setView: (v: ViewMode) => void }) {
+  const done = entries.filter(e => e.score_status === 'submitted').length; const todo = entries.length - done; const pct = entries.length ? Math.round(done * 100 / entries.length) : 0;
+  const singing = entries.filter(e => e.category_id === 'singing').length;
+  return <>
+    <div className="stats"><div className="stat"><div className="stat-top">Thí sinh được phân công<Icon n="users" /></div><b>{entries.length}</b><small>{singing} Singing · {entries.length - singing} Dancing</small></div>
+      <div className="stat green"><div className="stat-top">Đã hoàn thành chấm<Icon n="check" /></div><b>{done}</b><small>Đã nộp điểm chính thức</small></div>
+      <div className="stat amber"><div className="stat-top">Đang chờ chấm<Icon n="clock" /></div><b>{todo}</b><small>{todo} thí sinh chưa chấm</small></div>
+      <div className="stat"><div className="stat-top">Tiến độ hoàn thành<span>{pct}%</span></div><div className="bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${pct}%` }} /></div><small>{todo ? `Còn ${todo} tiết mục cần hoàn tất` : 'Đã chấm xong tất cả tiết mục'}</small></div></div>
+    <JudgeEntries entries={entries} openEntry={openEntry} view={view} setView={setView} title="Danh sách thí sinh được phân công" subtitle="Chấm điểm độc lập · Xác nhận một lần · Khóa điểm minh bạch" /></>;
+}
+function JudgeList({ entries, openEntry, view, setView }: { entries: Entry[]; openEntry: (e: Entry) => void; view: ViewMode; setView: (v: ViewMode) => void }) {
+  return <JudgeEntries entries={entries} openEntry={openEntry} view={view} setView={setView} title={`Danh sách thí sinh (${entries.length} tiết mục)`} subtitle="Chỉ hiển thị thí sinh thuộc phần phân công chấm của bạn." />;
+}
+function JudgeHistory({ entries, openEntry, user }: { entries: Entry[]; openEntry: (e: Entry) => void; user: User }) {
+  const rows = entries.filter(e => e.score_status === 'submitted').sort((a, b) => String(b.my_submitted_at || '').localeCompare(String(a.my_submitted_at || '')));
+  return <section className="card flush"><div className="card-head"><div><h2>Lịch sử chấm điểm chính thức</h2><p>Nhật ký các phiếu điểm đã xác nhận của giám khảo {user.displayName}. Phiếu đã nộp bị khóa, chỉ Ban Tổ chức mới mở lại được.</p></div><span className="status locked"><Icon n="lock" />{rows.length} đã nộp</span></div>
+    <div className="table-wrap"><table><thead><tr><th>Thời gian gửi</th><th>Mã</th><th>Thí sinh / nhóm</th><th>Hạng mục</th><th className="num">Tổng điểm</th><th>Trạng thái</th><th className="num">Chi tiết</th></tr></thead><tbody>{rows.map(e => <tr key={e.id}><td style={{ whiteSpace: 'nowrap' }}>{vnTime(e.my_submitted_at)}</td><td><span className="chip code">{e.entry_code}</span></td><td><b>{e.contestant_name}</b></td><td>{catChip(e)}</td><td className="num score-num">{fmt(e.my_score)}</td><td><StatusPill status="submitted" /></td><td className="num"><button className="btn line sm" onClick={() => openEntry(e)}>Xem phiếu</button></td></tr>)}</tbody></table>{!rows.length && <div className="empty">Bạn chưa nộp phiếu nào.</div>}</div></section>;
+}
+function ScorePage({ entry, entries, criteria, scores, setScores, comment, setComment, submission, busy, onSubmit, openEntry, back }: any) {
+  const [confirm, setConfirm] = useState(false);
+  const locked = submission?.status === 'submitted';
+  const valid = (c: Criterion) => scores[c.id] !== undefined && scores[c.id] !== '' && Number.isFinite(Number(scores[c.id])) && Number(scores[c.id]) >= 0 && Number(scores[c.id]) <= c.max_score;
+  const total = criteria.reduce((s: number, c: Criterion) => s + (Number(scores[c.id]) || 0), 0); const max = criteria.reduce((s: number, c: Criterion) => s + c.max_score, 0);
+  const filled = criteria.filter(valid).length; const complete = criteria.length > 0 && filled === criteria.length;
+  const idx = entries.findIndex((e: Entry) => e.id === entry.id); const prev = entries[idx - 1]; const next = entries[idx + 1];
+  return <>
+    <section className="card"><div className="score-head"><div>
+      <div className="chips"><span className="chip code">{entry.entry_code}</span>{catChip(entry)}<span className="chip round">{entry.round_name}</span><StatusPill status={submission?.status} /></div>
+      <h2>{entry.contestant_name}</h2><div className="meta">{entry.school || 'Chưa cập nhật trường'} · Tiết mục: <b>“{entry.title}”</b></div>
+      <div className="pager"><button className="btn line sm" onClick={back}><Icon n="left" />Danh sách</button><button className="btn line sm" disabled={!prev} onClick={() => prev && openEntry(prev)}>Thí sinh trước</button><button className="btn line sm" disabled={!next} onClick={() => next && openEntry(next)}>Thí sinh tiếp<Icon n="right" /></button></div></div>
+      {entry.video_url ? <a className="video-box" href={entry.video_url} target="_blank" rel="noopener noreferrer"><span className="play"><Icon n="play" fill /></span>Xem video phần thi<span style={{ fontSize: 11, opacity: .7 }}>Mở Google Drive ở tab mới</span></a> : <div className="video-box none">Chưa có video</div>}</div>
+      <div className="notice-bar"><Icon n="shield" />CHẤM ĐIỂM ĐỘC LẬP · XÁC NHẬN MỘT LẦN · KHÓA ĐIỂM MINH BẠCH</div></section>
+    {locked && <Alert kind="success">Phiếu đã nộp lúc {vnTime(submission.submitted_at)}. Phiếu đang khóa, không thể tự chỉnh sửa.</Alert>}
+    {submission?.status === 'reopened' && <Alert kind="warning">Ban Tổ chức đã mở lại phiếu này. Lý do: {submission.reopen_reason}</Alert>}
+    <div className="score-layout"><div>{criteria.map((c: Criterion, i: number) => { const bad = scores[c.id] !== undefined && scores[c.id] !== '' && !valid(c); return <div className={bad ? 'criterion bad' : 'criterion'} key={c.id}>
+      <div><h3>{i + 1}. {c.name}</h3><span className="max">Tối đa {fmt(c.max_score)} điểm</span>{bad && <div className="tiny" style={{ color: 'var(--red)', fontSize: 12, marginTop: 6 }}>Điểm phải từ 0 đến {fmt(c.max_score)}.</div>}</div>
+      <div className="score-input"><input disabled={locked} aria-label={`Điểm ${c.name}`} type="number" inputMode="decimal" min="0" max={c.max_score} step="0.5" value={scores[c.id] ?? ''} onChange={e => setScores({ ...scores, [c.id]: e.target.value })} placeholder="0" /><span>/ {fmt(c.max_score)}</span></div></div>; })}</div>
+      <aside className="sticky-col"><div className="total-card"><div className="lbl">TỔNG ĐIỂM TỰ ĐỘNG<em>Thang {fmt(max)}</em></div><div className="big">{fmt(total)} <small>/ {fmt(max)}</small></div><div className="bar"><i style={{ width: `${max ? Math.min(100, total * 100 / max) : 0}%` }} /></div><div className="prog"><span>Tiến độ nhập điểm</span><b>{filled} / {criteria.length} tiêu chí</b></div></div>
+        <div className="side-card"><h3>Nhận xét của giám khảo (không bắt buộc)</h3><textarea disabled={locked} value={comment} onChange={e => setComment(e.target.value)} maxLength={2000} placeholder="Ghi chú ngắn về phần thi..." />
+          {!locked && <><p className="note">Điểm nhập chỉ là tạm thời và chỉ được ghi nhận chính thức sau khi xác nhận gửi.</p><button className="btn primary block" disabled={!complete || busy} onClick={() => setConfirm(true)}><Icon n="check" />Kiểm tra và xác nhận</button>{!complete && <p className="note" style={{ margin: '10px 0 0' }}>Nhập đủ điểm cho {criteria.length} tiêu chí để nộp phiếu.</p>}</>}</div></aside></div>
+    {confirm && <Dialog title="Xác nhận nộp phiếu" intro="Sau khi nộp, phiếu bị khóa và bạn không thể tự chỉnh sửa. Hãy kiểm tra lại điểm trước khi gửi." onClose={() => setConfirm(false)}>
+      {criteria.map((c: Criterion, i: number) => <div className="detail-line" key={c.id}><span>{i + 1}. {c.name}<small>Tối đa {fmt(c.max_score)}</small></span><b>{fmt(scores[c.id])}</b></div>)}
+      <div className="detail-total"><span>{entry.entry_code} · Tổng điểm</span><b>{fmt(total)} / {fmt(max)}</b></div>
+      <div className="dialog-actions"><button className="btn line" onClick={() => setConfirm(false)}>Quay lại chỉnh sửa</button><button className="btn primary" disabled={busy} onClick={async () => { const ok = await onSubmit(); if (!ok) setConfirm(false); }}>{busy ? 'Đang nộp...' : 'Xác nhận và nộp điểm'}</button></div></Dialog>}
+  </>;
+}
+
+/* ───────── Admin ───────── */
+function Admin({ page, setPage, entries, refresh, setNotice }: { page: string; setPage: (p: string) => void; entries: Entry[]; refresh: () => Promise<void>; setNotice: (s: string) => void }) {
+  const [sub, setSub] = useState('progress'); const [judges, setJudges] = useState<Judge[]>([]); const [assignments, setAssignments] = useState<any[]>([]); const [submissions, setSubmissions] = useState<any[]>([]); const [ranking, setRanking] = useState<any[]>([]); const [audit, setAudit] = useState<any[]>([]); const [message, setMessage] = useState(''); const [busy, setBusy] = useState(false); const [editing, setEditing] = useState<Entry | null>(null); const [formOpen, setFormOpen] = useState(false); const [judgeForm, setJudgeForm] = useState(false); const [editingJudge, setEditingJudge] = useState<Judge | null>(null); const [deletingJudge, setDeletingJudge] = useState<Judge | null>(null); const [deletingEntry, setDeletingEntry] = useState<Entry | null>(null); const [lockingJudge, setLockingJudge] = useState<Judge | null>(null);
+  const reload = async () => { await refresh(); const [j, a, s, r] = await Promise.all([api('/users/judges'), api('/assignments'), api('/admin/submissions'), api('/ranking')]); setJudges(j); setAssignments(a); setSubmissions(s); setRanking(r); };
+  useEffect(() => { reload().catch(e => setMessage(e.message)); }, []);
+  useEffect(() => { const h = () => { reload().catch(() => {}); }; window.addEventListener('lightup-refresh', h); return () => window.removeEventListener('lightup-refresh', h); }, []);
+  useEffect(() => { if (page === 'manage' && sub === 'audit') api('/audit').then(setAudit).catch(e => setMessage(e.message)); }, [page, sub]);
+  async function action(fn: () => Promise<any>, success: string | ((r: any) => string)) { setBusy(true); setMessage(''); try { const r = await fn(); await reload(); if (sub === 'audit') setAudit(await api('/audit')); setNotice(typeof success === 'function' ? success(r) : success); return true; } catch (e: any) { setMessage(e.message); return false; } finally { setBusy(false); } }
+  function exportEntries() { const head = ['Mã tiết mục', 'Tên tiết mục', 'Tên thí sinh/nhóm', 'Trường', 'Hạng mục', 'Vòng thi', 'Cấp học', 'Link Google Drive']; const rows = entries.map(e => [e.entry_code, e.title, e.contestant_name, e.school, e.category_id, e.round_id, e.level, e.video_url]); download('lightup-thi-sinh.csv', [head, ...rows].map(r => r.map(csvCell).join(',')).join('\r\n')); }
+  async function importFile(file?: File) {
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer(); let text: string;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { text = new TextDecoder('windows-1258').decode(buf); }
+      const firstLine = text.replace(/^\ufeff/, '').split(/\r?\n/)[0] || '';
+      const delim = ['\t', ';', ','].map(d => [d, firstLine.split(d).length] as const).sort((a, b) => b[1] - a[1])[0][0];
+      const rows = parseCSV(text, delim);
+      if (rows.length < 2) throw new Error('File không có dữ liệu.');
+      const garbled = rows.slice(1).filter(r => r.some(c => !/^https?:/i.test(c) && /\p{L}\?\p{L}/u.test(c))).length;
+      if (text.includes('\ufffd') || garbled >= 2) throw new Error('File bị mất dấu tiếng Việt (chữ có dấu đã bị thay bằng dấu ?). Hãy xuất lại từ Excel hoặc Google Sheets bằng định dạng “CSV UTF-8” rồi nhập lại.');
+      const norm = (x: string) => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').trim().toLowerCase();
+      const headers = rows[0].map(norm);
+      const col = (...keys: string[]) => headers.findIndex(h => keys.includes(h));
+      const idx = { code: col('ma tiet muc', 'entrycode', 'ma'), title: col('ten tiet muc', 'title'), name: col('ten thi sinh/nhom', 'contestantname', 'ten thi sinh'), school: col('truong', 'school'), cat: col('hang muc', 'categoryid'), round: col('vong thi', 'roundid'), level: col('cap hoc', 'level'), url: col('link google drive', 'videourl', 'link video', 'link') };
+      if (idx.code < 0 || idx.title < 0 || idx.name < 0 || idx.cat < 0) throw new Error('Không nhận ra dòng tiêu đề. File cần có các cột: Mã tiết mục, Tên tiết mục, Tên thí sinh/nhóm, Hạng mục (Hát/Nhảy), Vòng thi, Link Google Drive. Bạn có thể bấm “Tải mẫu” để lấy file chuẩn.');
+      const cell = (r: string[], i: number) => (i < 0 ? '' : (r[i] || '').trim());
+      const hosts = ['drive.google.com', 'docs.google.com', 'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'];
+      const errors: string[] = []; const seen = new Set<string>();
+      const payload = rows.slice(1).map((r, i) => {
+        const n = i + 2; const cat = norm(cell(r, idx.cat)); const rnd = norm(cell(r, idx.round)); const url = cell(r, idx.url); const code = cell(r, idx.code);
+        const categoryId = /nhay|dance/.test(cat) ? 'dance' : /hat|sing/.test(cat) ? 'singing' : '';
+        const roundId = !rnd || /so loai|prelim/.test(rnd) ? 'preliminary' : /chung|final/.test(rnd) ? 'final' : '';
+        if (!code || !cell(r, idx.title) || !cell(r, idx.name)) errors.push(`Dòng ${n}: thiếu mã, tên tiết mục hoặc tên thí sinh`);
+        if (!categoryId) errors.push(`Dòng ${n}: hạng mục “${cell(r, idx.cat)}” không hợp lệ (dùng Hát hoặc Nhảy)`);
+        if (!roundId) errors.push(`Dòng ${n}: vòng thi “${cell(r, idx.round)}” không hợp lệ (dùng Sơ loại hoặc Chung kết)`);
+        if (url) { try { if (!hosts.includes(new URL(url).hostname)) throw new Error(); } catch { errors.push(`Dòng ${n}: link video phải là Google Drive hoặc YouTube`); } }
+        if (code) { const k = code.toUpperCase(); if (seen.has(k)) errors.push(`Dòng ${n}: mã ${code} bị trùng trong file`); seen.add(k); }
+        return { entryCode: code, title: cell(r, idx.title), contestantName: cell(r, idx.name), school: cell(r, idx.school), categoryId, roundId, level: cell(r, idx.level), videoUrl: url };
+      });
+      if (errors.length) throw new Error(errors.slice(0, 6).join(' · ') + (errors.length > 6 ? ` · … và ${errors.length - 6} lỗi khác` : ''));
+      await action(() => post('/entries/import', { entries: payload }), `Đã nhập ${payload.length} tiết mục.`);
+    } catch (e: any) { setMessage(e.message); }
+  }
+  const msg = message && <Alert kind="info" onClose={() => setMessage('')}>{message}</Alert>;
+  if (page === 'ranking') return <>{msg}<RankingPanel rows={ranking} /></>;
+  if (page === 'manage') return <>{msg}
+    <div className="subtabs" role="tablist">{[['progress', 'Tiến độ chấm'], ['entries', 'Thí sinh'], ['assign', 'Phân công'], ['submissions', 'Phiếu điểm'], ['audit', 'Nhật ký']].map(([id, label]) => <button key={id} role="tab" aria-selected={sub === id} className={sub === id ? 'active' : ''} onClick={() => setSub(id)}>{label}</button>)}</div>
+    {sub === 'progress' && <ProgressPanel entries={entries.filter(e => e.status === 'active')} assignments={assignments} submissions={submissions} goAssign={() => setSub('assign')} />}
+    {sub === 'entries' && <EntriesPanel entries={entries} onDelete={(e: Entry) => setDeletingEntry(e)} onEdit={(e: Entry | null) => { setEditing(e); setFormOpen(true); }} onImport={importFile} onExport={exportEntries} />}
+    {sub === 'assign' && <AssignmentsPanel entries={entries.filter(e => e.status === 'active')} judges={judges.filter(j => j.active)} assignments={assignments} busy={busy} onAssign={(b: any) => b.entryId.startsWith('__') ? action(() => post('/assignments/bulk', { judgeId: b.judgeId, categoryId: b.entryId === '__all__' ? '' : b.entryId.slice(6) }), (r: any) => r.added ? `Đã phân công thêm ${r.added} tiết mục.` : 'Giám khảo đã được phân công tất cả tiết mục này từ trước.') : action(() => post('/assignments', b), 'Đã phân công giám khảo.')} onRemove={(id: string) => action(() => api(`/assignments/${id}`, { method: 'DELETE' }), 'Đã gỡ phân công.')} />}
+    {sub === 'submissions' && <SubmissionsPanel submissions={submissions} busy={busy} onReopen={(id: string, reason: string) => action(() => post(`/submissions/${id}/reopen`, { reason }), 'Đã mở lại phiếu.')} />}
+    {sub === 'audit' && <AuditPanel rows={audit} />}
+    {deletingEntry && <DeleteDialog title="Xóa thí sinh / tiết mục?" name={`${deletingEntry.entry_code} · ${deletingEntry.title} (${deletingEntry.contestant_name})`} scored={submissions.filter(s => s.entry_id === deletingEntry.id).length} scoredHint="Tiết mục này đã có phiếu chấm nên không thể xóa để bảo toàn dữ liệu điểm. Hãy mở “Sửa” và chuyển trạng thái sang “Rút lui”." intro="Tiết mục và các phân công giám khảo của tiết mục này sẽ bị xóa vĩnh viễn. Thao tác không thể hoàn tác." busy={busy} onClose={() => setDeletingEntry(null)} onConfirm={async () => { const t = deletingEntry; setDeletingEntry(null); await action(() => api(`/entries/${t.id}`, { method: 'DELETE' }), `Đã xóa tiết mục ${t.entry_code}.`); }} />}
+    {formOpen && <EntryForm editing={editing} busy={busy} onClose={() => { setFormOpen(false); setEditing(null); }} onSave={async (body: any, id?: string) => { const ok = await action(() => id ? api(`/entries/${id}`, { method: 'PUT', body: JSON.stringify(body) }) : post('/entries', body), id ? 'Đã cập nhật tiết mục.' : 'Đã thêm tiết mục.'); if (ok) { setFormOpen(false); setEditing(null); } }} />}</>;
+  /* overview */
+  const active = entries.filter(e => e.status === 'active'); const singing = active.filter(e => e.category_id === 'singing').length;
+  const submitted = submissions.filter(s => s.status === 'submitted').length; const waiting = Math.max(0, assignments.length - submitted); const official = ranking.filter(r => r.official).length;
+  const missing = ranking.filter(r => r.assigned_count > 0 && !r.official);
+  return <>{msg}
+    <div className="stats"><div className="stat"><div className="stat-top">Tổng thí sinh<Icon n="users" /></div><b>{active.length}</b><small>{singing} Singing · {active.length - singing} Dancing</small></div>
+      <div className="stat"><div className="stat-top">Tài khoản GK<Icon n="shield" /></div><b>{judges.length}</b><small>{judges.filter(j => j.active).length} hoạt động{judges.some(j => !j.active) ? <b style={{ color: 'var(--red)', marginLeft: 6 }}>· {judges.filter(j => !j.active).length} đã khóa</b> : ''}</small></div>
+      <div className="stat green"><div className="stat-top">Phiếu đã gửi<Icon n="check" /></div><b>{submitted}</b><small>Trên tổng {assignments.length} lượt phân công</small></div>
+      <div className="stat amber"><div className="stat-top">Phiếu đang chờ<Icon n="clock" /></div><b>{waiting}</b><small>{missing.length} tiết mục chưa đủ phiếu</small></div>
+      <div className="stat"><div className="stat-top">Đã xếp hạng<Icon n="trophy" /></div><b>{official}</b><small>Đủ phiếu của mọi giám khảo</small></div></div>
+    <div className="two-col">
+      <section className="card"><div className="card-head"><div><h2>Quản lý tài khoản Giám khảo</h2><p>Admin tạo và quản lý tài khoản giám khảo chấm thi độc lập.</p></div><button className="btn primary sm" onClick={() => setJudgeForm(true)}><Icon n="plus" />Thêm giám khảo</button></div>
+        {judges.map(j => <div className="list-row" key={j.id} style={j.active ? undefined : { opacity: .72, background: 'var(--red-soft)', borderRadius: 10, padding: '12px 10px' }}><div><b>{j.display_name}</b><small>{j.username} · Đã chấm {submissions.filter(s => s.judge_id === j.id && s.status === 'submitted').length}/{assignments.filter(a => a.judge_id === j.id).length} tiết mục</small></div><div className="row-actions"><span className={`status ${j.active ? 'done' : 'off'}`}>{j.active ? <><Icon n="check" />Hoạt động</> : <><Icon n="lock" />Đã khóa</>}</span><button className={j.active ? 'link-btn danger' : 'link-btn'} disabled={busy} onClick={() => j.active ? setLockingJudge(j) : action(() => api(`/users/judges/${j.id}`, { method: 'PATCH', body: JSON.stringify({ active: true }) }), `Đã mở khóa tài khoản ${j.display_name}.`)}>{j.active ? 'Khóa' : 'Mở khóa'}</button><button className="link-btn" disabled={busy} onClick={() => setEditingJudge(j)}>Sửa</button><button className="link-btn danger" disabled={busy} onClick={() => setDeletingJudge(j)}>Xóa</button></div></div>)}
+        {!judges.length && <div className="empty">Chưa có giám khảo. Hãy thêm tài khoản đầu tiên.</div>}</section>
+      <section className="card"><div className="card-head"><div><h2>Giám sát nộp điểm &amp; thao tác nhanh</h2><p>Chỉ phiếu đã xác nhận gửi mới được tính vào bảng xếp hạng. Tiết mục thiếu phiếu sẽ bị loại trừ.</p></div></div>
+        {missing.slice(0, 5).map(r => <div className="alert-row" key={r.id}><b>{r.entry_code} · {r.contestant_name}</b><small>Còn thiếu {r.assigned_count - r.submitted_count} phiếu ({r.submitted_count}/{r.assigned_count})</small></div>)}
+        {!missing.length && <div className="empty" style={{ padding: 20 }}>Không có tiết mục nào đang thiếu phiếu.</div>}
+        <div className="actions-row"><button className="btn navy" onClick={() => { setSub('progress'); setPage('manage'); }}><Icon n="eye" />Tiến độ chấm</button><button className="btn primary" onClick={() => setPage('ranking')}><Icon n="trophy" />Bảng xếp hạng</button></div></section></div>
+    {judgeForm && <JudgeForm busy={busy} onClose={() => setJudgeForm(false)} onCreate={async (b: any) => { if (await action(() => post('/users/judges', b), 'Đã tạo tài khoản giám khảo.')) setJudgeForm(false); }} />}
+    {editingJudge && <JudgeForm editing={editingJudge} busy={busy} onClose={() => setEditingJudge(null)} onCreate={async (b: any) => { if (await action(() => api(`/users/judges/${editingJudge.id}`, { method: 'PUT', body: JSON.stringify(b) }), 'Đã cập nhật tài khoản giám khảo.')) setEditingJudge(null); }} />}
+    {lockingJudge && (() => { const pend = assignments.filter(a => a.judge_id === lockingJudge.id).length - submissions.filter(x => x.judge_id === lockingJudge.id && x.status === 'submitted').length; return <Dialog title="Khóa tài khoản giám khảo?" intro={`Giám khảo ${lockingJudge.display_name} sẽ bị đăng xuất và không đăng nhập được cho đến khi bạn mở khóa. Các phiếu đã nộp vẫn được giữ nguyên.`} onClose={() => setLockingJudge(null)}>{pend > 0 && <Alert kind="warning">Giám khảo này còn {pend} tiết mục chưa nộp phiếu. Các tiết mục đó sẽ chưa đủ phiếu và chưa vào bảng xếp hạng chính thức cho đến khi bạn mở khóa hoặc gỡ phân công.</Alert>}<div className="dialog-actions"><button className="btn line" onClick={() => setLockingJudge(null)}>Hủy</button><button className="btn danger" disabled={busy} onClick={async () => { const t = lockingJudge; setLockingJudge(null); await action(() => api(`/users/judges/${t.id}`, { method: 'PATCH', body: JSON.stringify({ active: false }) }), `Đã khóa tài khoản ${t.display_name}.`); }}>Khóa tài khoản</button></div></Dialog>; })()}
+    {deletingJudge && <DeleteDialog title="Xóa tài khoản giám khảo?" name={`${deletingJudge.display_name} (${deletingJudge.username})`} scored={submissions.filter(s => s.judge_id === deletingJudge.id).length} scoredHint="Giám khảo này đã có phiếu chấm nên không thể xóa để bảo toàn dữ liệu điểm. Hãy dùng chức năng “Khóa” thay thế." intro={`Tài khoản và ${assignments.filter(a => a.judge_id === deletingJudge.id).length} phân công chưa chấm của giám khảo này sẽ bị xóa vĩnh viễn. Thao tác không thể hoàn tác.`} busy={busy} onClose={() => setDeletingJudge(null)} onConfirm={async () => { const t = deletingJudge; setDeletingJudge(null); await action(() => api(`/users/judges/${t.id}`, { method: 'DELETE' }), `Đã xóa tài khoản giám khảo ${t.display_name}.`); }} />}</>;
+}
+function JudgeForm({ busy, onClose, onCreate, editing }: any) {
+  const [f, setF] = useState({ displayName: editing?.display_name || '', username: editing?.username || '', password: '' });
+  return <Dialog title={editing ? 'Sửa tài khoản giám khảo' : 'Thêm giám khảo'} intro={editing ? 'Để trống mật khẩu nếu không muốn đổi. Giám khảo đang đăng nhập vẫn dùng được phiên hiện tại đến khi hết hạn.' : 'Admin tạo tài khoản; hệ thống không cho đăng ký tự do.'} onClose={onClose}><form onSubmit={e => { e.preventDefault(); onCreate(f); }} style={{ display: 'grid', gap: 14 }}>
+    <label className="field"><span>Họ tên giám khảo</span><input required value={f.displayName} onChange={e => setF({ ...f, displayName: e.target.value })} /></label>
+    <label className="field"><span>Tên đăng nhập</span><input required autoComplete="off" value={f.username} onChange={e => setF({ ...f, username: e.target.value })} /></label>
+    <label className="field"><span>{editing ? 'Mật khẩu mới (tối thiểu 12 ký tự, để trống nếu không đổi)' : 'Mật khẩu (tối thiểu 12 ký tự)'}</span><input type="password" required={!editing} minLength={12} autoComplete="new-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} /></label>
+    <div className="dialog-actions"><button type="button" className="btn line" onClick={onClose}>Hủy</button><button className="btn primary" disabled={busy}>{editing ? 'Lưu thay đổi' : 'Tạo tài khoản'}</button></div></form></Dialog>;
+}
+function DeleteDialog({ title, name, intro, scored, scoredHint, busy, onClose, onConfirm }: { title: string; name: string; intro: string; scored: number; scoredHint: string; busy: boolean; onClose: () => void; onConfirm: () => void }) {
+  const blocked = scored > 0;
+  return <Dialog title={title} intro={blocked ? undefined : intro} onClose={onClose}>
+    <div className="detail-total" style={{ marginBottom: 12 }}><span>Đối tượng</span><b>{name}</b></div>
+    {blocked && <Alert kind="warning">{scoredHint} (Hiện có {scored} phiếu chấm.)</Alert>}
+    <div className="dialog-actions"><button className="btn line" onClick={onClose}>{blocked ? 'Đóng' : 'Hủy'}</button>{!blocked && <button className="btn danger" disabled={busy} onClick={onConfirm}>Xóa vĩnh viễn</button>}</div></Dialog>;
+}
+function EntryForm({ editing, busy, onClose, onSave }: any) {
+  const [form, setForm] = useState<any>(editing ? { entryCode: editing.entry_code, title: editing.title, contestantName: editing.contestant_name, school: editing.school, categoryId: editing.category_id, roundId: editing.round_id, level: editing.level, videoUrl: editing.video_url, status: editing.status || 'active' } : { entryCode: '', title: '', contestantName: '', school: '', categoryId: 'singing', roundId: 'preliminary', level: '', videoUrl: '', status: 'active' });
+  const set = (k: string, v: string) => setForm((f: any) => ({ ...f, [k]: v }));
+  return <Dialog wide title={editing ? 'Cập nhật tiết mục' : 'Thêm tiết mục mới'} intro="Video lưu bằng link Google Drive hoặc YouTube công khai; cần cấp quyền xem cho giám khảo." onClose={onClose}><form className="form-grid" onSubmit={e => { e.preventDefault(); onSave(form, editing?.id); }}>
+    <label className="field"><span>Mã tiết mục</span><input required value={form.entryCode} onChange={e => set('entryCode', e.target.value)} /></label>
+    <label className="field"><span>Tên tiết mục</span><input required value={form.title} onChange={e => set('title', e.target.value)} /></label>
+    <label className="field"><span>Tên thí sinh/nhóm</span><input required value={form.contestantName} onChange={e => set('contestantName', e.target.value)} /></label>
+    <label className="field"><span>Trường</span><input value={form.school} onChange={e => set('school', e.target.value)} /></label>
+    <label className="field"><span>Hạng mục</span><select value={form.categoryId} onChange={e => set('categoryId', e.target.value)}><option value="singing">Hát tiếng Anh</option><option value="dance">Nhảy tiếng Anh</option></select></label>
+    <label className="field"><span>Vòng thi</span><select value={form.roundId} onChange={e => set('roundId', e.target.value)}><option value="preliminary">Sơ loại</option><option value="final">Chung kết</option></select></label>
+    <label className="field"><span>Cấp học</span><input value={form.level} onChange={e => set('level', e.target.value)} /></label>
+    {editing ? <label className="field"><span>Trạng thái</span><select value={form.status} onChange={e => set('status', e.target.value)}><option value="active">Đang dự thi</option><option value="withdrawn">Rút lui</option></select></label> : <span />}
+    <label className="field span-2"><span>Link video (Google Drive / YouTube)</span><input type="url" placeholder="https://drive.google.com/... hoặc https://youtu.be/..." value={form.videoUrl} onChange={e => set('videoUrl', e.target.value)} /></label>
+    <div className="dialog-actions span-2"><button type="button" className="btn line" onClick={onClose}>Hủy</button><button className="btn primary" disabled={busy}>Lưu tiết mục</button></div></form></Dialog>;
+}
+function EntriesPanel({ entries, onEdit, onDelete, onImport, onExport }: any) {
+  const [q, setQ] = useState(''); const [cat, setCat] = useState('all');
+  const list = entries.filter((e: Entry) => (cat === 'all' || e.category_id === cat) && `${e.entry_code} ${e.title} ${e.contestant_name} ${e.school}`.toLowerCase().includes(q.toLowerCase()));
+  const tpl = () => download('mau-import-lightup.csv', ['Mã tiết mục,Tên tiết mục,Tên thí sinh/nhóm,Trường,Hạng mục,Vòng thi,Cấp học,Link Google Drive', 'LU001,Tên tiết mục,Tên cá nhân hoặc nhóm,Tên trường,singing,preliminary,Tiểu học,https://drive.google.com/file/d/ID/view'].join('\r\n'));
+  return <section className="card flush"><div className="card-head"><div><h2>Quản lý tiết mục dự thi</h2><p>Mỗi tiết mục là một đối tượng chấm điểm độc lập. Video lưu bằng link Google Drive hoặc YouTube.</p></div><button className="btn primary sm" onClick={() => onEdit(null)}><Icon n="plus" />Thêm tiết mục</button></div>
+    <div className="head-tools"><div className="toolbar"><div className="input-icon"><Icon n="search" /><input aria-label="Tìm tiết mục" placeholder="Tìm mã, tên tiết mục, thí sinh, trường..." value={q} onChange={e => setQ(e.target.value)} /></div>
+      <select aria-label="Lọc hạng mục" value={cat} onChange={e => setCat(e.target.value)}><option value="all">Tất cả hạng mục</option><option value="singing">Hát tiếng Anh</option><option value="dance">Nhảy tiếng Anh</option></select>
+      <button className="btn line sm" onClick={onExport}><Icon n="download" />Xuất CSV/Excel</button><label className="btn line sm file-btn"><Icon n="upload" />Nhập CSV<input type="file" accept=".csv,text/csv" onChange={e => { onImport(e.target.files?.[0]); e.target.value = ''; }} /></label><button className="link-btn" onClick={tpl}>Tải mẫu</button></div></div>
+    <div className="table-wrap"><table><thead><tr><th>Mã</th><th>Tiết mục / Thí sinh</th><th>Hạng mục</th><th>Vòng</th><th>Video</th><th>Trạng thái</th><th className="num">Thao tác</th></tr></thead><tbody>{list.map((e: Entry) => <tr key={e.id}><td><span className="chip code">{e.entry_code}</span></td><td><b>{e.title}</b><small>{e.contestant_name}{e.school ? ` · ${e.school}` : ''}</small></td><td>{catChip(e)}</td><td>{e.round_name}</td><td>{e.video_url ? <a href={e.video_url} target="_blank" rel="noreferrer">Mở link</a> : <span className="status warn">Chưa có</span>}</td><td><span className={`status ${e.status === 'active' ? 'done' : 'off'}`}>{e.status === 'active' ? 'Đang dự thi' : 'Rút lui'}</span></td><td className="num"><div className="row-actions"><button className="link-btn" onClick={() => onEdit(e)}>Sửa</button><button className="link-btn danger" onClick={() => onDelete(e)}>Xóa</button></div></td></tr>)}</tbody></table>{!list.length && <div className="empty">Chưa có tiết mục phù hợp.</div>}</div></section>;
+}
+function AssignmentsPanel({ entries, judges, assignments, busy, onAssign, onRemove }: any) {
+  const [judgeId, setJudgeId] = useState(''); const [entryId, setEntryId] = useState(''); const [rm, setRm] = useState<any>(null); const [bulk, setBulk] = useState(false);
+  useEffect(() => { if (!judgeId && judges[0]) setJudgeId(judges[0].id); if (!entryId && entries[0]) setEntryId(entries[0].id); }, [judges, entries]);
+  const isBulk = entryId.startsWith('__');
+  const scope = entryId === '__cat:singing' ? entries.filter((e: Entry) => e.category_id === 'singing') : entryId === '__cat:dance' ? entries.filter((e: Entry) => e.category_id === 'dance') : entries;
+  const already = new Set(assignments.filter((a: any) => a.judge_id === judgeId).map((a: any) => a.entry_id));
+  const toAdd = scope.filter((e: Entry) => !already.has(e.id)).length;
+  const judgeName = judges.find((j: Judge) => j.id === judgeId)?.display_name || '';
+  const scopeLabel = entryId === '__cat:singing' ? 'tất cả tiết mục Hát' : entryId === '__cat:dance' ? 'tất cả tiết mục Nhảy' : 'tất cả tiết mục';
+  const submit = () => isBulk ? setBulk(true) : onAssign({ judgeId, entryId });
+  return <section className="card flush"><div className="card-head"><div><h2>Phân công giám khảo</h2><p>Một tiết mục có thể được chấm bởi nhiều giám khảo. Chọn “Tất cả” để phân công hàng loạt; tiết mục đã phân công trước đó sẽ được bỏ qua. Chỉ gỡ được khi chưa phát sinh phiếu nộp.</p></div></div>
+    <div className="head-tools"><div className="toolbar"><select aria-label="Giám khảo" value={judgeId} onChange={e => setJudgeId(e.target.value)} style={{ flex: 1 }}><option value="">Chọn giám khảo</option>{judges.map((j: Judge) => <option key={j.id} value={j.id}>{j.display_name}</option>)}</select>
+      <select aria-label="Tiết mục" value={entryId} onChange={e => setEntryId(e.target.value)} style={{ flex: 1.4 }}><option value="">Chọn tiết mục</option>
+        <optgroup label="Phân công hàng loạt"><option value="__all__">Tất cả tiết mục ({entries.length})</option><option value="__cat:singing">Tất cả tiết mục Hát ({entries.filter((e: Entry) => e.category_id === 'singing').length})</option><option value="__cat:dance">Tất cả tiết mục Nhảy ({entries.filter((e: Entry) => e.category_id === 'dance').length})</option></optgroup>
+        <optgroup label="Từng tiết mục">{entries.map((e: Entry) => <option key={e.id} value={e.id}>{e.entry_code} · {e.title}</option>)}</optgroup></select>
+      <button className="btn primary" disabled={busy || !judgeId || !entryId || (isBulk && toAdd === 0)} onClick={submit}>Phân công</button></div>
+      {isBulk && judgeId && <p className="fine" style={{ padding: '10px 0 0' }}>{toAdd > 0 ? `Sẽ thêm ${toAdd} tiết mục mới cho giám khảo này` : 'Giám khảo này đã được phân công tất cả tiết mục trong nhóm này'}{scope.length - toAdd > 0 && toAdd > 0 ? `, bỏ qua ${scope.length - toAdd} tiết mục đã có.` : '.'}</p>}</div>
+    <div className="table-wrap"><table><thead><tr><th>Mã tiết mục</th><th>Tên tiết mục</th><th>Giám khảo</th><th /></tr></thead><tbody>{assignments.map((a: any) => <tr key={a.id}><td><span className="chip code">{a.entry_code}</span></td><td>{a.title}</td><td>{a.judge_name}</td><td className="num"><button className="link-btn danger" onClick={() => setRm(a)}>Gỡ</button></td></tr>)}</tbody></table>{!assignments.length && <div className="empty">Chưa có phân công.</div>}</div>
+    {bulk && <Dialog title="Phân công hàng loạt?" intro={`Giám khảo ${judgeName} sẽ được phân công thêm ${toAdd} tiết mục (${scopeLabel}).${scope.length - toAdd > 0 ? ` ${scope.length - toAdd} tiết mục đã phân công trước đó sẽ được bỏ qua.` : ''} Bạn có thể gỡ từng phân công sau, miễn là chưa có phiếu nộp.`} onClose={() => setBulk(false)}><div className="dialog-actions"><button className="btn line" onClick={() => setBulk(false)}>Hủy</button><button className="btn primary" disabled={busy} onClick={() => { onAssign({ judgeId, entryId }); setBulk(false); }}>Phân công {toAdd} tiết mục</button></div></Dialog>}
+    {rm && <Dialog title="Gỡ phân công?" intro={`Giám khảo ${rm.judge_name} sẽ không còn thấy tiết mục ${rm.entry_code} · ${rm.title}.`} onClose={() => setRm(null)}><div className="dialog-actions"><button className="btn line" onClick={() => setRm(null)}>Giữ lại</button><button className="btn danger" onClick={() => { onRemove(rm.id); setRm(null); }}>Gỡ phân công</button></div></Dialog>}</section>;
+}
+function SubmissionsPanel({ submissions, busy, onReopen }: any) {
+  const [detail, setDetail] = useState<any>(null); const [reopen, setReopen] = useState<any>(null); const [reason, setReason] = useState(''); const [err, setErr] = useState('');
+  async function inspect(id: string) { setErr(''); try { setDetail(await api(`/admin/submissions/${id}`)); } catch (e: any) { setErr(e.message); } }
+  return <section className="card flush"><div className="card-head"><div><h2>Quản lý phiếu chấm</h2><p>Chỉ Admin được xem điểm của các giám khảo. Khi mở lại, hệ thống ghi lý do và giữ bản điểm cũ trong nhật ký.</p></div></div>{err && <div style={{ padding: '0 22px' }}><Alert kind="error" onClose={() => setErr('')}>{err}</Alert></div>}
+    <div className="table-wrap"><table><thead><tr><th>Tiết mục</th><th>Giám khảo</th><th className="num">Điểm</th><th>Trạng thái</th><th>Thời gian</th><th className="num">Thao tác</th></tr></thead><tbody>{submissions.map((s: any) => <tr key={s.id}><td><b>{s.entry_code} · {s.title}</b><small>{s.contestant_name}</small></td><td>{s.judge_name}</td><td className="num score-num">{fmt(s.total_score)}</td><td><StatusPill status={s.status} /></td><td style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{vnTime(s.submitted_at)}</td><td className="num"><div className="row-actions"><button className="link-btn" onClick={() => inspect(s.id)}>Chi tiết</button>{s.status === 'submitted' && <button className="link-btn danger" onClick={() => { setReopen(s); setReason(''); }}>Mở lại</button>}</div></td></tr>)}</tbody></table>{!submissions.length && <div className="empty">Chưa có phiếu điểm nào.</div>}</div>
+    {detail && <Dialog title={`${detail.entry_code} · ${detail.title}`} intro={`Giám khảo: ${detail.judge_name}`} onClose={() => setDetail(null)}>{detail.details?.map((d: any, i: number) => <div className="detail-line" key={d.criterion_id}><span>{i + 1}. {d.name}<small>Tối đa {fmt(d.max_score)} điểm</small></span><b>{fmt(d.score)}</b></div>)}<div className="detail-total"><span>Tổng điểm</span><b>{fmt(detail.total_score)}</b></div>{detail.comment && <p style={{ fontSize: 13, color: 'var(--muted)', lineHeight: 1.6 }}>Nhận xét: {detail.comment}</p>}<div className="dialog-actions"><button className="btn line" onClick={() => setDetail(null)}>Đóng</button></div></Dialog>}
+    {reopen && <Dialog title="Mở lại phiếu chấm" intro={`${reopen.entry_code} · ${reopen.title} — giám khảo ${reopen.judge_name} sẽ có thể sửa và nộp lại. Lý do được ghi vào nhật ký.`} onClose={() => setReopen(null)}><label className="field"><span>Lý do mở lại</span><textarea rows={3} autoFocus value={reason} onChange={e => setReason(e.target.value)} /></label><div className="dialog-actions"><button className="btn line" onClick={() => setReopen(null)}>Hủy</button><button className="btn danger" disabled={busy || !reason.trim()} onClick={async () => { await onReopen(reopen.id, reason.trim()); setReopen(null); }}>Mở lại phiếu</button></div></Dialog>}</section>;
+}
+function RankingPanel({ rows }: { rows: any[] }) {
+  const [cat, setCat] = useState('Hát tiếng Anh'); const [round, setRound] = useState('');
+  const cats = useMemo(() => Array.from(new Set(rows.map(r => r.category_name))) as string[], [rows]); const rounds = useMemo(() => Array.from(new Set(rows.map(r => r.round_name))) as string[], [rows]);
+  useEffect(() => { if (cats.length && !cats.includes(cat)) setCat(cats[0]); if (rounds.length && !rounds.includes(round)) setRound(rounds[0]); }, [cats, rounds]);
+  const group = rows.filter(r => r.category_name === cat && r.round_name === round);
+  const official = group.filter(r => r.official).sort((a, b) => Number(b.average_score) - Number(a.average_score) || a.contestant_name.localeCompare(b.contestant_name, 'vi', { sensitivity: 'base' }));
+  const rankOf = (r: any) => 1 + official.filter(x => Number(x.average_score) > Number(r.average_score)).length;
+  const pending = group.filter(r => !r.official).sort((a, b) => b.submitted_count - a.submitted_count || a.contestant_name.localeCompare(b.contestant_name, 'vi', { sensitivity: 'base' }));
+  const ordered = [...official, ...pending];
+  const exportRanking = () => download('lightup-bang-xep-hang.csv', [['Hạng', 'Mã', 'Tiết mục', 'Thí sinh/nhóm', 'Hạng mục', 'Vòng', 'Điểm trung bình', 'Số phiếu', 'Trạng thái'], ...ordered.map(r => [r.official ? rankOf(r) : '', r.entry_code, r.title, r.contestant_name, r.category_name, r.round_name, r.official ? r.average_score : '', `${r.submitted_count}/${r.assigned_count}`, r.official ? 'Đủ phiếu' : 'Chưa đủ'])].map(row => row.map(csvCell).join(',')).join('\r\n'));
+  const slot = (i: number, cls: string, tier: string) => { const r = official[i]; return r ? <div className={`podium-card ${cls}`}><span className="medal">{cls === 'p1' ? <Icon n="trophy" /> : `#${rankOf(r)}`}</span><span className="tier">{tier}</span><h3>{r.contestant_name}</h3><span className="school">{r.school || r.title}</span><div className="avg">ĐIỂM TRUNG BÌNH<b>{fmt(r.average_score)}</b></div></div> : <div className={`podium-card ${cls} ghost`}><span className="medal">#{i + 1}</span><span className="tier">{tier}</span><span className="school">Chưa có</span></div>; };
+  return <><div className="board-head"><div><small>FPT SCHOOLS HÀ TĨNH · LIVE LEADERBOARD</small><h2>Bảng xếp hạng Light Up Hà Tĩnh 2026</h2></div>
+    <div className="chips"><div className="segmented" role="tablist">{cats.map(c => <button key={c} role="tab" aria-selected={cat === c} className={cat === c ? 'active' : ''} onClick={() => setCat(c)}>{c}</button>)}</div>{rounds.length > 1 && <select aria-label="Vòng thi" value={round} onChange={e => setRound(e.target.value)}>{rounds.map(r => <option key={r}>{r}</option>)}</select>}</div></div>
+    <div className="podium">{slot(1, 'p2', 'GIẢI NHÌ')}{slot(0, 'p1', 'QUÁN QUÂN')}{slot(2, 'p3', 'GIẢI BA')}</div>
+    <section className="card flush"><div className="card-head"><div><h2>Bảng xếp hạng chính thức</h2><p>Chấm điểm độc lập · Xác nhận một lần · Chỉ tính điểm đã xác nhận gửi. Quy tắc xử lý đồng điểm theo quy chế Ban Tổ chức.</p></div><div className="chips"><span className="status done">Hoàn thành: {official.length}/{group.length} đủ phiếu</span><button className="btn line sm" onClick={exportRanking}><Icon n="download" />Xuất bảng điểm</button></div></div>
+      <div className="table-wrap"><table><thead><tr><th>Hạng</th><th>Thí sinh / nhóm</th><th>Trường</th><th>Tiến độ phiếu</th><th>Trạng thái</th><th className="num">Điểm trung bình</th></tr></thead><tbody>{ordered.map(r => { const k = r.official ? rankOf(r) : 0; return <tr key={r.id}><td>{r.official ? <span className={`rank-badge r${k <= 3 ? k : ''}`}>#{k}</span> : '—'}</td><td><b>{r.contestant_name}</b><small>{r.entry_code} · {r.title}</small></td><td>{r.school || '—'}</td><td>{r.submitted_count}/{r.assigned_count}</td><td><span className={`status ${r.official ? 'done' : r.assigned_count ? 'warn' : 'off'}`}>{r.official ? 'Đủ phiếu' : r.assigned_count ? `Đang chấm (còn ${r.assigned_count - r.submitted_count})` : 'Chưa phân công'}</span></td><td className="num score-num">{r.official ? fmt(r.average_score) : '—'}</td></tr>; })}</tbody></table>{!ordered.length && <div className="empty">Chưa có tiết mục trong hạng mục và vòng này.</div>}</div></section></>;
+}
+function ProgressPanel({ entries, assignments, submissions, goAssign }: any) {
+  const [q, setQ] = useState(''); const [cat, setCat] = useState('all'); const [st, setSt] = useState('all'); const [sort, setSort] = useState('votes');
+  const rows = useMemo(() => entries.map((e: Entry) => {
+    const judges = assignments.filter((a: any) => a.entry_id === e.id).map((a: any) => {
+      const sub = submissions.find((x: any) => x.entry_id === e.id && x.judge_id === a.judge_id);
+      return { name: a.judge_name, locked: !a.judge_active, status: sub?.status === 'submitted' ? 'done' : sub?.status === 'reopened' ? 'reopen' : 'wait' };
+    });
+    const total = judges.length; const done = judges.filter((j: any) => j.status === 'done').length;
+    const state = total === 0 ? 'none' : done === total ? 'full' : done === 0 ? 'zero' : 'partial';
+    return { e, judges, total, done, state };
+  }), [entries, assignments, submissions]);
+  const count = (k: string) => rows.filter((r: any) => r.state === k).length;
+  const byName = (a: any, b: any) => a.e.contestant_name.localeCompare(b.e.contestant_name, 'vi', { sensitivity: 'base' }) || a.e.entry_code.localeCompare(b.e.entry_code, 'vi', { numeric: true });
+  const sorters: Record<string, (a: any, b: any) => number> = { votes: (a, b) => b.done - a.done || byName(a, b), missing: (a, b) => (b.total - b.done) - (a.total - a.done) || byName(a, b), code: (a, b) => a.e.entry_code.localeCompare(b.e.entry_code, 'vi', { numeric: true }) };
+  const shown = rows.filter((r: any) => (cat === 'all' || r.e.category_id === cat) && (st === 'all' || (st === 'full' ? r.state === 'full' : st === 'missing' ? r.state === 'partial' || r.state === 'zero' : r.state === st)) && `${r.e.entry_code} ${r.e.title} ${r.e.contestant_name} ${r.judges.map((j: any) => j.name).join(' ')}`.toLowerCase().includes(q.toLowerCase())).sort(sorters[sort]);
+  const label: Record<string, [string, string]> = { full: ['done', 'Đủ phiếu'], partial: ['warn', 'Thiếu phiếu'], zero: ['todo', 'Chưa có phiếu'], none: ['off', 'Chưa phân công'] };
+  const exportProgress = () => download('lightup-tien-do-cham.csv', [['Mã', 'Tiết mục', 'Thí sinh/nhóm', 'Hạng mục', 'Vòng', 'Số GK được phân công', 'Số phiếu đã nộp', 'GK đã nộp', 'GK chưa nộp', 'Trạng thái'], ...shown.map((r: any) => [r.e.entry_code, r.e.title, r.e.contestant_name, r.e.category_name, r.e.round_name, r.total, r.done, r.judges.filter((j: any) => j.status === 'done').map((j: any) => j.name).join('; '), r.judges.filter((j: any) => j.status !== 'done').map((j: any) => j.name).join('; '), label[r.state][1]])].map(row => row.map(csvCell).join(',')).join('\r\n'));
+  return <>
+    <div className="stats"><div className="stat green"><div className="stat-top">Đủ phiếu<Icon n="check" /></div><b>{count('full')}</b><small>Đã vào bảng xếp hạng</small></div>
+      <div className="stat amber"><div className="stat-top">Thiếu phiếu<Icon n="clock" /></div><b>{count('partial')}</b><small>Mới có một phần giám khảo nộp</small></div>
+      <div className="stat"><div className="stat-top">Chưa có phiếu nào<Icon n="edit" /></div><b>{count('zero')}</b><small>Đã phân công, chưa ai nộp</small></div>
+      <div className="stat"><div className="stat-top">Chưa phân công<Icon n="alert" /></div><b>{count('none')}</b><small>{count('none') ? <button className="link-btn" style={{ padding: 0 }} onClick={goAssign}>Đi tới Phân công</button> : 'Tất cả đã có giám khảo'}</small></div></div>
+    <section className="card flush"><div className="card-head"><div><h2>Tiến độ chấm theo từng thí sinh</h2><p>Mỗi tiết mục được phân công cho bao nhiêu giám khảo và ai đã nộp phiếu. Mặc định xếp theo số phiếu đã nộp từ nhiều đến ít; bằng nhau thì xếp theo tên A–Z.</p></div><button className="btn line sm" onClick={exportProgress}><Icon n="download" />Xuất CSV</button></div>
+      <div className="head-tools"><div className="toolbar"><div className="input-icon"><Icon n="search" /><input aria-label="Tìm" placeholder="Tìm mã, thí sinh, tiết mục hoặc giám khảo..." value={q} onChange={e => setQ(e.target.value)} /></div>
+        <select aria-label="Lọc hạng mục" value={cat} onChange={e => setCat(e.target.value)}><option value="all">Tất cả hạng mục</option><option value="singing">Hát tiếng Anh</option><option value="dance">Nhảy tiếng Anh</option></select>
+        <select aria-label="Lọc trạng thái" value={st} onChange={e => setSt(e.target.value)}><option value="all">Tất cả trạng thái</option><option value="missing">Chưa đủ phiếu</option><option value="full">Đủ phiếu</option><option value="zero">Chưa có phiếu nào</option><option value="none">Chưa phân công</option></select>
+        <select aria-label="Sắp xếp" value={sort} onChange={e => setSort(e.target.value)}><option value="votes">Nhiều phiếu nhất trước</option><option value="missing">Còn thiếu nhiều phiếu trước</option><option value="code">Theo mã tiết mục</option></select></div></div>
+      <div className="table-wrap"><table><thead><tr><th>Mã</th><th>Thí sinh / tiết mục</th><th>Hạng mục</th><th>Tiến độ</th><th>Giám khảo</th><th>Trạng thái</th></tr></thead><tbody>{shown.map((r: any) => { const [cls, text] = label[r.state]; return <tr key={r.e.id}>
+        <td><span className="chip code">{r.e.entry_code}</span></td>
+        <td><b>{r.e.contestant_name}</b><small>{r.e.title}</small></td>
+        <td>{catChip(r.e)}<small>{r.e.round_name}</small></td>
+        <td style={{ minWidth: 120 }}><b>{r.done}/{r.total}</b> phiếu<div className="bar" role="progressbar" aria-valuenow={r.done} aria-valuemin={0} aria-valuemax={r.total}><i style={{ width: `${r.total ? r.done * 100 / r.total : 0}%` }} /></div></td>
+        <td><div className="chips">{r.judges.map((j: any, i: number) => <span key={i} className={`chip judge-${j.status}`} title={j.status === 'done' ? 'Đã nộp phiếu' : j.status === 'reopen' ? 'Phiếu được mở lại, chờ nộp lại' : 'Chưa nộp phiếu'}>{j.status === 'done' ? '✓' : j.status === 'reopen' ? '↺' : '…'} {j.name}{j.locked && j.status !== 'done' ? ' 🔒 (đã khóa)' : ''}</span>)}{!r.judges.length && <span style={{ color: 'var(--muted)', fontSize: 12 }}>Chưa có</span>}</div></td>
+        <td><span className={`status ${cls}`}>{text}{r.state === 'partial' ? ` (còn ${r.total - r.done})` : ''}</span></td></tr>; })}</tbody></table>{!shown.length && <div className="empty">Không có tiết mục phù hợp.</div>}</div></section></>;
+}
+function AuditPanel({ rows }: { rows: any[] }) {
+  return <section className="card flush"><div className="card-head"><div><h2>Nhật ký hoạt động (Audit log)</h2><p>Lưu vết các thao tác quan trọng, gồm mở lại phiếu và thay đổi phân công. Không thể xóa. Hiển thị tối đa 200 dòng mới nhất, giờ Việt Nam.</p></div></div><div className="table-wrap"><table><thead><tr><th>Thời gian</th><th>Người thực hiện</th><th>Mô tả</th><th>Thao tác</th><th>Chi tiết kỹ thuật</th></tr></thead><tbody>{rows.map(r => <tr key={r.id}><td style={{ whiteSpace: 'nowrap', fontSize: 12 }}>{vnTime(r.created_at)}</td><td>{r.actor_name}</td><td style={{ minWidth: 280 }}>{r.description || '—'}</td><td><span className="chip code">{r.action}</span></td><td className="audit-detail">{r.details}</td></tr>)}</tbody></table>{!rows.length && <div className="empty">Chưa có lịch sử.</div>}</div></section>;
+}
+
+createRoot(document.getElementById('root')!).render(<App />);

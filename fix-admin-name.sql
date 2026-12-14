@@ -1,0 +1,1 @@
+UPDATE users SET display_name = 'Quản trị viên Light Up' WHERE username = 'admin';

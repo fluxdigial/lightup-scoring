@@ -1,0 +1,18 @@
+name = "lightup-scoring"
+main = "src/worker.ts"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "lightup-db"
+database_id = "cf488d92-28ae-43ac-878e-f2b6f4ca1000"
+migrations_dir = "migrations"
+
+[vars]
+APP_NAME = "LIGHT UP 2026 – Hệ thống chấm điểm"
