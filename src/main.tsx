@@ -432,18 +432,19 @@ function SubmissionsPanel({ submissions, busy, onReopen }: any) {
 }
 function RankingPanel({ rows, activeRound }: { rows: any[]; activeRound: 'preliminary' | 'final' }) {
   const [cat, setCat] = useState('singing');
-  const [board, setBoard] = useState('A');
   const selectedRound = activeRound;
   const selectedCat = rows.some(r => r.category_id === cat) ? cat : (rows.some(r => r.category_id === 'singing') ? 'singing' : 'dance');
   const categoryLabel = selectedCat === 'singing' ? 'Hát tiếng Anh' : 'Nhảy trên nền nhạc tiếng Anh';
   const roundLabel = selectedRound === 'final' ? 'Chung kết' : 'Sơ loại';
-  const group = rows.filter(r => r.category_id === selectedCat && r.round_id === selectedRound && r.board === board);
+  const group = rows.filter(r => r.category_id === selectedCat && r.round_id === selectedRound);
   const byName = (a: any, b: any) => a.contestant_name.localeCompare(b.contestant_name, 'vi', { sensitivity: 'base' });
-  const official = group.filter(r => r.official).sort((a, b) => Number(a.rank_board || 999999) - Number(b.rank_board || 999999) || byName(a, b));
+  const official = group.filter(r => r.official).sort((a, b) => Number(a.rank || 999999) - Number(b.rank || 999999) || byName(a, b));
   const pending = group.filter(r => !r.official).sort((a, b) => b.submitted_count - a.submitted_count || byName(a, b));
-  const ordered = [...official, ...pending];
-  const ties = official.filter(r => r.tie_board).length;
-  const exportRanking = () => download(`lightup-bang-xep-hang-${selectedCat}-${selectedRound}-${board}.csv`, [['Hạng', 'Mã', 'Tiết mục', 'Thí sinh/nhóm', 'Bảng', 'Hạng mục', 'Vòng', 'Điểm trung bình', 'Điểm trừ vượt giờ', 'Số phiếu', 'Trạng thái'], ...ordered.map(r => [r.official ? r.rank_board : '', r.entry_code, r.title, r.contestant_name, r.board, r.category_name, r.round_name, r.official ? r.average_score : '', r.penalty || '', `${r.submitted_count}/${r.assigned_count}`, r.official ? (r.tie_board ? 'Đủ phiếu - bằng điểm, chờ BGK quyết định' : 'Đủ phiếu') : 'Chưa đủ'])].map(row => row.map(csvCell).join(',')).join('\r\n'));
+  const podium = official.slice(0, 3);
+  const rest = [...official.slice(3), ...pending];
+  const ties = official.filter(r => r.tie).length;
+  const medal = (k: number) => k === 1 ? '🥇' : k === 2 ? '🥈' : '🥉';
+  const exportRanking = () => download(`lightup-bang-xep-hang-${selectedCat}-${selectedRound}.csv`, [['Hạng', 'Mã', 'Tiết mục', 'Thí sinh/nhóm', 'Trường', 'Bảng', 'Hạng mục', 'Vòng', 'Điểm trung bình', 'Điểm trừ vượt giờ', 'Số phiếu', 'Trạng thái'], ...[...official, ...pending].map(r => [r.official ? r.rank : '', r.entry_code, r.title, r.contestant_name, r.school || '', r.board || '', r.category_name, r.round_name, r.official ? r.average_score : '', r.penalty || '', `${r.submitted_count}/${r.assigned_count}`, r.official ? (r.tie ? 'Đủ phiếu - bằng điểm, chờ BGK quyết định' : 'Đủ phiếu') : 'Chưa đủ'])].map(row => row.map(csvCell).join(',')).join('\r\n'));
   return <>
     <div className="board-head ranking-toolbar"><div><small>FPT SCHOOLS HÀ TĨNH · LIVE LEADERBOARD</small><h2>Bảng xếp hạng Light Up Hà Tĩnh 2026</h2></div>
       <div className="ranking-controls">
@@ -454,20 +455,27 @@ function RankingPanel({ rows, activeRound }: { rows: any[]; activeRound: 'prelim
       </div>
     </div>
     <section className="card flush ranking-card">
-      <div className="card-head ranking-card-head"><div><h2>{categoryLabel} · {roundLabel}</h2><p>Xếp hạng độc lập trong từng bảng. Thí sinh cần tối thiểu 3 phiếu hợp lệ để có thứ hạng; các trường hợp chưa đủ phiếu vẫn được liệt kê ở cuối danh sách.</p></div>
+      <div className="card-head ranking-card-head"><div><h2>{categoryLabel} · {roundLabel}</h2><p>Xếp hạng chung toàn hạng mục, không chia theo bảng. Thí sinh cần tối thiểu 3 phiếu hợp lệ để có thứ hạng; các trường hợp chưa đủ phiếu vẫn được liệt kê ở cuối danh sách.</p></div>
         <div className="chips"><span className="status done">Đủ phiếu: {official.length}/{group.length}</span><button className="btn line sm" onClick={exportRanking}><Icon n="download" />Xuất bảng điểm</button></div>
       </div>
-      <div className="ranking-board-tabs" role="tablist" aria-label="Chọn bảng">
-        {(['A', 'B', 'C'] as const).map(b => <button key={b} role="tab" aria-selected={board === b} className={board === b ? 'active' : ''} onClick={() => setBoard(b)}><b>Bảng {b}</b><small>{b === 'A' ? 'Tiểu học' : b === 'B' ? 'THCS' : 'THPT'}</small></button>)}
-      </div>
       {ties > 0 && <div style={{ padding: '0 22px' }}><Alert kind="warning">{ties} tiết mục vẫn bằng điểm sau khi xét hết tiêu chí phân định. Theo thể lệ, Ban Giám khảo biểu quyết; nếu ngang phiếu thì Trưởng Ban Giám khảo quyết định và ghi biên bản.</Alert></div>}
-      <div className="table-wrap"><table className="ranking-table"><thead><tr><th>Hạng</th><th>Thí sinh / nhóm</th><th>Mã tiết mục</th><th>Trường</th><th>Tiến độ phiếu</th><th>Trạng thái</th><th className="num">Điểm trung bình</th></tr></thead><tbody>{ordered.map(r => { const k = r.official ? Number(r.rank_board || 0) : 0; const rankClass = k >= 1 && k <= 3 ? `rank-row-${k}` : ''; return <tr key={r.id} className={rankClass}>
-        <td>{r.official ? <span className={`rank-badge r${k <= 3 ? k : ''}`} title={r.tie_board ? 'Đồng hạng, chờ Ban Giám khảo quyết định' : undefined}>{k === 1 ? '🥇 1' : k === 2 ? '🥈 2' : k === 3 ? '🥉 3' : `#${k}`}{r.tie_board ? '=' : ''}</span> : '—'}</td>
-        <td><b>{r.contestant_name}</b><small>{r.title}</small></td><td><span className="chip code">{r.entry_code}</span></td><td>{r.school || '—'}</td>
+      {podium.length > 0 && <div className="podium">{podium.map((r, i) => { const k = Number(r.rank || i + 1); return <div key={r.id} className={`podium-card p${i + 1}`}>
+        <div className="podium-medal">{medal(i + 1)}</div>
+        <span className="podium-rank">Hạng {k}{r.tie ? '=' : ''}</span>
+        <b className="podium-name">{r.contestant_name}</b>
+        <small className="podium-piece">{r.title}</small>
+        <small className="podium-school">{r.school || '—'}{r.board ? ` · Bảng ${r.board}` : ''}</small>
+        <div className="podium-score">{fmt(r.average_score)}<small>điểm</small></div>
+        <span className="chip code">{r.entry_code}</span>
+        {(r.penalty > 0 || r.trimmed > 0) && <small className="podium-note">{r.penalty > 0 ? `đã trừ ${r.penalty} (vượt giờ)` : ''}{r.penalty > 0 && r.trimmed > 0 ? ' · ' : ''}{r.trimmed > 0 ? `bỏ ${r.trimmed} phiếu cao/thấp nhất` : ''}</small>}
+      </div>; })}</div>}
+      <div className="table-wrap"><table className="ranking-table"><thead><tr><th>Hạng</th><th>Thí sinh / nhóm</th><th>Mã tiết mục</th><th>Trường</th><th>Bảng</th><th>Tiến độ phiếu</th><th>Trạng thái</th><th className="num">Điểm trung bình</th></tr></thead><tbody>{rest.map(r => { const k = r.official ? Number(r.rank || 0) : 0; const rankClass = k >= 1 && k <= 3 ? `rank-row-${k}` : ''; return <tr key={r.id} className={rankClass}>
+        <td>{r.official ? <span className={`rank-badge r${k <= 3 ? k : ''}`} title={r.tie ? 'Đồng hạng, chờ Ban Giám khảo quyết định' : undefined}>{`#${k}`}{r.tie ? '=' : ''}</span> : '—'}</td>
+        <td><b>{r.contestant_name}</b><small>{r.title}</small></td><td><span className="chip code">{r.entry_code}</span></td><td>{r.school || '—'}</td><td>{r.board ? `Bảng ${r.board}` : '—'}</td>
         <td>{r.submitted_count}/{r.assigned_count}{!r.official && <small className="ranking-vote-note">Cần tối thiểu 3 phiếu</small>}</td>
-        <td><span className={`status ${r.official ? (r.tie_board ? 'warn' : 'done') : r.assigned_count ? 'warn' : 'off'}`}>{r.official ? (r.tie_board ? 'Bằng điểm – chờ BGK' : 'Đủ phiếu') : r.assigned_count ? 'Chưa đủ 3 phiếu' : 'Chưa phân công'}</span></td>
+        <td><span className={`status ${r.official ? (r.tie ? 'warn' : 'done') : r.assigned_count ? 'warn' : 'off'}`}>{r.official ? (r.tie ? 'Bằng điểm – chờ BGK' : 'Đủ phiếu') : r.assigned_count ? 'Chưa đủ 3 phiếu' : 'Chưa phân công'}</span></td>
         <td className="num score-num">{r.official ? fmt(r.average_score) : '—'}{r.official && (r.penalty > 0 || r.trimmed > 0) && <small>{r.penalty > 0 ? `đã trừ ${r.penalty} (vượt giờ)` : ''}{r.penalty > 0 && r.trimmed > 0 ? ' · ' : ''}{r.trimmed > 0 ? `bỏ ${r.trimmed} phiếu cao/thấp nhất` : ''}</small>}</td>
-      </tr>; })}</tbody></table>{!ordered.length && <div className="empty">Chưa có thí sinh trong {categoryLabel.toLowerCase()} · {roundLabel.toLowerCase()} · {BOARD_NAMES[board]}.</div>}</div>
+      </tr>; })}</tbody></table>{!group.length && <div className="empty">Chưa có thí sinh trong {categoryLabel.toLowerCase()} · {roundLabel.toLowerCase()}.</div>}{group.length > 0 && !rest.length && <div className="empty">Chưa có thêm thí sinh ngoài top 3.</div>}</div>
     </section>
   </>;
 }
