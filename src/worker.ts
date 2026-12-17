@@ -217,7 +217,7 @@ const normBoard = (value: unknown, level: unknown): string => {
   return '';
 };
 const round2 = (x: number) => Math.round((x + Number.EPSILON) * 100) / 100;
-const INPUT_ERRORS = ['Link video', 'bảng thi', 'Điểm trừ'];
+const INPUT_ERRORS = ['Link video', 'bảng thi', 'Điểm trừ', 'Email người đại diện'];
 const isInputError = (err: any) => INPUT_ERRORS.some(k => String(err?.message || '').includes(k));
 async function validateEntry(db: D1Database, b: any) {
   const entryCode = String(b.entryCode || '').trim().toUpperCase();
@@ -226,20 +226,23 @@ async function validateEntry(db: D1Database, b: any) {
   const categoryId = String(b.categoryId || '');
   const roundId = String(b.roundId || '');
   const videoUrl = validDriveUrl(b.videoUrl);
+  const representativePhone = String(b.representativePhone || '').trim();
+  const representativeEmail = String(b.representativeEmail || '').trim().toLowerCase();
+  if (representativeEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(representativeEmail)) throw new Error('Email người đại diện không hợp lệ.');
   if (!entryCode || !title || !contestantName || !['singing', 'dance'].includes(categoryId) || !['preliminary', 'final'].includes(roundId)) throw new Error('Thiếu hoặc sai thông tin bắt buộc.');
   if (videoUrl === null) throw new Error('Link video phải là đường dẫn Google Drive hoặc YouTube hợp lệ.');
   const board = normBoard(b.board, b.level);
   if (!BOARDS.includes(board)) throw new Error('Chưa xác định được bảng thi. Hãy chọn Bảng A (Tiểu học), B (THCS) hoặc C (THPT).');
   let penalty: number | null = null;
   if (b.penalty !== undefined && b.penalty !== null && b.penalty !== '') { penalty = Number(b.penalty); if (!Number.isFinite(penalty) || penalty < 0 || penalty > 5) throw new Error('Điểm trừ vượt thời lượng phải từ 0 đến 5.'); }
-  return { entryCode, title, contestantName, school: String(b.school || '').trim(), categoryId, roundId, level: String(b.level || '').trim(), videoUrl, board, penalty };
+  return { entryCode, title, contestantName, school: String(b.school || '').trim(), categoryId, roundId, level: String(b.level || '').trim(), videoUrl, board, penalty, representativePhone, representativeEmail };
 }
 app.post('/api/entries', requireRole('admin'), async c => {
   const b = await c.req.json<any>();
   try {
     const e = await validateEntry(c.env.DB, b); const id = uid();
-    await c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
-      .bind(id, e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0).run();
+    await c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty,representative_phone,representative_email) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(id, e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0, e.representativePhone, e.representativeEmail).run();
     await audit(c.env.DB, current(c)!.id, 'create_entry', 'entry', id, { entryCode: e.entryCode });
     return c.json({ id, ok: true }, 201);
   } catch (err: any) { return fail(c, isInputError(err) ? err.message : 'Không thể lưu. Kiểm tra mã tiết mục có bị trùng không.'); }
@@ -252,8 +255,8 @@ app.put('/api/entries/:id', requireRole('admin'), async c => {
     if (!existing || existing.deleted_at) return fail(c, 'Không tìm thấy tiết mục.', 404);
     const hasScores = await c.env.DB.prepare('SELECT id FROM submissions WHERE entry_id=? LIMIT 1').bind(c.req.param('id')).first();
     if (hasScores && (existing.category_id !== e.categoryId || existing.round_id !== e.roundId)) return fail(c, 'Không thể đổi hạng mục hoặc vòng thi sau khi đã phát sinh phiếu chấm.');
-    await c.env.DB.prepare('UPDATE entries SET entry_code=?,title=?,contestant_name=?,school=?,category_id=?,round_id=?,level=?,video_url=?,board=?,penalty=?,status=? WHERE id=?')
-      .bind(e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? Number(existing.penalty || 0), b.status === 'withdrawn' ? 'withdrawn' : 'active', c.req.param('id')).run();
+    await c.env.DB.prepare('UPDATE entries SET entry_code=?,title=?,contestant_name=?,school=?,category_id=?,round_id=?,level=?,video_url=?,board=?,penalty=?,status=?,representative_phone=?,representative_email=? WHERE id=?')
+      .bind(e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? Number(existing.penalty || 0), b.status === 'withdrawn' ? 'withdrawn' : 'active', e.representativePhone, e.representativeEmail, c.req.param('id')).run();
     await audit(c.env.DB, current(c)!.id, 'update_entry', 'entry', c.req.param('id'), { entryCode: e.entryCode });
     return c.json({ ok: true });
   } catch (err: any) { return fail(c, isInputError(err) ? err.message : 'Không thể cập nhật tiết mục.'); }
@@ -337,8 +340,8 @@ app.post('/api/entries/import', requireRole('admin'), async c => {
   const codes = new Set<string>();
   for (const e of validated) { if (codes.has(e.entryCode)) return fail(c, `Mã tiết mục trùng trong file: ${e.entryCode}`); codes.add(e.entryCode); }
   try {
-    const statements = validated.map(e => c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
-      .bind(uid(), e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0));
+    const statements = validated.map(e => c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty,representative_phone,representative_email) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .bind(uid(), e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0, e.representativePhone, e.representativeEmail));
     await c.env.DB.batch(statements);
     await audit(c.env.DB, current(c)!.id, 'import_entries', 'entries', 'bulk', { count: validated.length });
     return c.json({ ok: true, imported: validated.length }, 201);
@@ -512,8 +515,8 @@ app.post('/api/entries/promote', requireRole('admin'), async c => {
   for (const e of src.results as any[]) {
     let code = `${e.entry_code}-CK`; for (let n = 2; codes.has(code); n++) code = `${e.entry_code}-CK${n}`;
     codes.add(code); const nid = uid(); created.push({ id: nid, code });
-    statements.push(c.env.DB.prepare("INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty,source_entry_id) VALUES(?,?,?,?,?,?,'final',?,?,?,0,?)")
-      .bind(nid, code, e.title, e.contestant_name, e.school, e.category_id, e.level, e.video_url, e.board, e.id));
+    statements.push(c.env.DB.prepare("INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty,source_entry_id,representative_phone,representative_email) VALUES(?,?,?,?,?,?,'final',?,?,?,0,?,?,?)")
+      .bind(nid, code, e.title, e.contestant_name, e.school, e.category_id, e.level, e.video_url, e.board, e.id, e.representative_phone || '', e.representative_email || ''));
   }
   try { await c.env.DB.batch(statements); } catch { return fail(c, 'Không thể tạo tiết mục chung kết. Hãy tải lại trang và thử lại.', 409); }
   await audit(c.env.DB, current(c)!.id, 'promote_entries', 'entries', 'bulk', { count: created.length, codes: created.map(x => x.code), judgesReassigned: false });
