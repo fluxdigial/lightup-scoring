@@ -521,11 +521,12 @@ app.post('/api/entries/promote', requireRole('admin'), async c => {
 });
 app.get('/api/ranking', requireRole('admin'), async c => {
   const db = c.env.DB;
-  const [ents, asg, subs, dets] = await Promise.all([
+  const [ents, asg, subs, dets, decisions] = await Promise.all([
     db.prepare("SELECT e.id,e.entry_code,e.title,e.contestant_name,e.school,e.status,e.board,e.penalty,e.category_id,e.round_id,e.source_entry_id,c.name category_name,r.name round_name FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id WHERE e.status='active' AND e.deleted_at IS NULL").all<any>(),
     db.prepare('SELECT a.entry_id,COUNT(DISTINCT a.judge_id) n FROM assignments a JOIN users u ON u.id=a.judge_id WHERE u.active=1 AND u.role=\'judge\' GROUP BY a.entry_id').all<any>(),
     db.prepare("SELECT s.id,s.entry_id,s.total_score FROM submissions s JOIN assignments a ON a.entry_id=s.entry_id AND a.judge_id=s.judge_id WHERE s.status='submitted'").all<any>(),
-    db.prepare("SELECT d.submission_id,d.score,cr.sort_order FROM score_details d JOIN criteria cr ON cr.id=d.criterion_id JOIN submissions s ON s.id=d.submission_id WHERE s.status='submitted' AND cr.sort_order<=3").all<any>()
+    db.prepare("SELECT d.submission_id,d.score,cr.sort_order FROM score_details d JOIN criteria cr ON cr.id=d.criterion_id JOIN submissions s ON s.id=d.submission_id WHERE s.status='submitted' AND cr.sort_order<=3").all<any>(),
+    db.prepare('SELECT group_key, ordered_entry_ids FROM ranking_decisions').all<any>()
   ]);
   const assigned = new Map<string, number>((asg.results as any[]).map(x => [x.entry_id, Number(x.n)]));
   const subsBy = new Map<string, any[]>(); for (const x of subs.results as any[]) { if (!subsBy.has(x.entry_id)) subsBy.set(x.entry_id, []); subsBy.get(x.entry_id)!.push(x); }
@@ -539,19 +540,47 @@ app.get('/api/ranking', requireRole('admin'), async c => {
     const penalty = Number(e.penalty || 0); const raw = mean === null ? null : round2(mean);
     return { ...e, penalty, assigned_count: assignedCount, submitted_count: submittedCount, trimmed: mine.length - used.length,
       raw_average: raw, average_score: raw === null ? null : round2(raw - penalty), tiebreak: tb.slice(0, e.category_id === 'dance' ? 3 : 2),
-      official: submittedCount >= 3, rank: null, rank_board: null, tie: false, tie_board: false };
+      required_judges: e.round_id === 'final' ? 4 : 3, official: submittedCount >= (e.round_id === 'final' ? 4 : 3), rank: null, tie: false, tie_group_key: null, manually_resolved: false };
   });
   // Thể lệ III.5.3: bằng điểm thì xét lần lượt tiêu chí phân định (Hát: phát âm, nhạc cảm; Nhảy: kỹ thuật, cảm nhạc, sáng tạo).
-  const cmp = (a: any, b: any) => { const d = Number(b.average_score) - Number(a.average_score); if (d) return d; for (let i = 0; i < a.tiebreak.length; i++) { const t = b.tiebreak[i] - a.tiebreak[i]; if (t) return t; } return 0; };
-  const assignRanks = (list: any[], rankKey: 'rank' | 'rank_board', tieKey: 'tie' | 'tie_board') => {
-    const sorted = list.filter(x => x.official).sort((a, b) => cmp(a, b) || a.contestant_name.localeCompare(b.contestant_name, 'vi'));
-    sorted.forEach((x, i) => { if (i > 0 && cmp(sorted[i - 1], x) === 0) { x[rankKey] = sorted[i - 1][rankKey]; x[tieKey] = true; sorted[i - 1][tieKey] = true; } else x[rankKey] = i + 1; });
-  };
+  const baseCmp = (a: any, b: any) => { const d = Number(b.average_score) - Number(a.average_score); if (d) return d; for (let i = 0; i < a.tiebreak.length; i++) { const t = Number(b.tiebreak[i] || 0) - Number(a.tiebreak[i] || 0); if (t) return t; } return 0; };
+  const decisionMap = new Map<string, string[]>((decisions.results as any[]).map(x => [x.group_key, JSON.parse(x.ordered_entry_ids || '[]')]));
   const groupBy = (keyFn: (x: any) => string) => { const m = new Map<string, any[]>(); for (const x of rows) { const k = keyFn(x); if (!m.has(k)) m.set(k, []); m.get(k)!.push(x); } return m; };
-  for (const g of groupBy(x => `${x.category_id}|${x.round_id}`).values()) assignRanks(g, 'rank', 'tie');
-  for (const g of groupBy(x => `${x.category_id}|${x.round_id}|${x.board}`).values()) assignRanks(g, 'rank_board', 'tie_board');
+  for (const g of groupBy(x => `${x.category_id}|${x.round_id}`).values()) {
+    const eligible = g.filter(x => x.official);
+    const tieGroups = groupByFor(eligible, x => `${x.category_id}|${x.round_id}|${x.average_score}|${x.tiebreak.join(',')}`);
+    for (const [key, members] of tieGroups) if (members.length > 1) {
+      const groupKey = key;
+      members.forEach(x => x.tie_group_key = groupKey);
+      const order = decisionMap.get(groupKey) || [];
+      if (members.every(x => order.includes(x.id)) && order.length === members.length) {
+        const pos = new Map(order.map((id, i) => [id, i]));
+        members.forEach(x => { x.manual_order = pos.get(x.id); x.manually_resolved = true; });
+      }
+    }
+    eligible.sort((a, b) => baseCmp(a, b) || ((a.manual_order ?? 999999) - (b.manual_order ?? 999999)) || a.contestant_name.localeCompare(b.contestant_name, 'vi'));
+    eligible.forEach((x, i) => { x.rank = i + 1; x.tie = !!x.tie_group_key && !x.manually_resolved; });
+  }
+  function groupByFor(list: any[], keyFn: (x: any) => string) { const m = new Map<string, any[]>(); for (const x of list) { const k = keyFn(x); if (!m.has(k)) m.set(k, []); m.get(k)!.push(x); } return m; }
+  // Giữ thứ hạng theo bảng riêng cho quy trình chọn tiết mục vào Chung kết; bảng giải thưởng chính vẫn xếp chung toàn hạng mục.
+  for (const g of groupByFor(rows.filter(x => x.official), x => `${x.category_id}|${x.round_id}|${x.board}`).values()) {
+    const sorted = [...g].sort((a, b) => baseCmp(a, b) || a.contestant_name.localeCompare(b.contestant_name, 'vi'));
+    sorted.forEach((x, i) => { if (i > 0 && baseCmp(sorted[i - 1], x) === 0) { x.rank_board = sorted[i - 1].rank_board; x.tie_board = true; sorted[i - 1].tie_board = true; } else { x.rank_board = i + 1; x.tie_board = false; } });
+  }
   rows.sort((a, b) => a.category_name.localeCompare(b.category_name, 'vi') || a.round_name.localeCompare(b.round_name, 'vi') || a.entry_code.localeCompare(b.entry_code, 'vi', { numeric: true }));
   return c.json(rows);
+});
+app.post('/api/ranking/decision', requireRole('admin'), async c => {
+  const body = await c.req.json<{ groupKey?: string; orderedEntryIds?: string[]; note?: string }>();
+  const groupKey = String(body.groupKey || ''); const ids = Array.isArray(body.orderedEntryIds) ? body.orderedEntryIds.map(String) : [];
+  if (!groupKey || ids.length < 2 || new Set(ids).size !== ids.length) return fail(c, 'Dữ liệu phân định không hợp lệ.');
+  const rows = await c.env.DB.prepare(`SELECT id,category_id,round_id FROM entries WHERE id IN (${ids.map(() => '?').join(',')}) AND status='active' AND deleted_at IS NULL`).bind(...ids).all<any>();
+  if ((rows.results as any[]).length !== ids.length) return fail(c, 'Có tiết mục không hợp lệ hoặc đã bị thay đổi.');
+  const first = (rows.results as any[])[0];
+  if ((rows.results as any[]).some(x => x.category_id !== first.category_id || x.round_id !== first.round_id)) return fail(c, 'Các tiết mục phải cùng vòng thi và hạng mục.');
+  await c.env.DB.prepare(`INSERT INTO ranking_decisions(group_key,category_id,round_id,ordered_entry_ids,note,updated_at) VALUES(?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(group_key) DO UPDATE SET ordered_entry_ids=excluded.ordered_entry_ids,note=excluded.note,updated_at=CURRENT_TIMESTAMP`).bind(groupKey, first.category_id, first.round_id, JSON.stringify(ids), String(body.note || '')).run();
+  await audit(c.env.DB, current(c)!.id, 'ranking_tie_decision', 'ranking', groupKey, { orderedEntryIds: ids, note: String(body.note || '') });
+  return c.json({ ok: true });
 });
 app.get('/api/admin/submissions', requireRole('admin'), async c => {
   const r = await c.env.DB.prepare(`SELECT s.*,u.display_name judge_name,e.entry_code,e.title,e.contestant_name FROM submissions s JOIN users u ON u.id=s.judge_id JOIN entries e ON e.id=s.entry_id WHERE e.deleted_at IS NULL ORDER BY s.submitted_at DESC`).all();
