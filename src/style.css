@@ -68,6 +68,8 @@ input:disabled, textarea:disabled { background: #f6f7fa; color: #5a6480; }
 .chip.singing { background: var(--blue-soft); color: var(--blue); }
 .chip.dance { background: #ffe9d6; color: #a14a0c; }
 .chip.code { background: #eef0f6; color: var(--navy); font-family: 'JetBrains Mono', monospace; font-weight: 700; }
+.chip.type-group { background: var(--green-soft); color: var(--green); }
+.chip.type-individual { background: #f1f3f8; color: #56617c; }
 .chip.round { background: #f1f3f8; color: #56617c; }
 .status { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 99px; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .status.todo { background: #eef0f5; color: #56617c; }

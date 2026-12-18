@@ -106,14 +106,19 @@ npm run dev
 
 Trong Admin → Thí sinh → Tải mẫu. Mẫu CSV có các cột:
 
-1. Mã tiết mục
-2. Tên tiết mục
-3. Tên thí sinh/nhóm
-4. Trường
-5. Hạng mục (`singing` hoặc `dance`)
-6. Vòng thi (`preliminary` hoặc `final`)
-7. Cấp học
-8. Link Google Drive
+| Cột | Bắt buộc | Giá trị |
+|---|---|---|
+| Mã tiết mục | Có | Không trùng nhau |
+| Tên tiết mục | Có | |
+| Hình thức dự thi | Không | `Cá nhân` hoặc `Nhóm` (để trống = Cá nhân) |
+| Tên thí sinh/nhóm | Có | Tên cá nhân hoặc tên nhóm |
+| SĐT người đại diện | Không | Chỉ admin xem được |
+| Email người đại diện | Không | Chỉ admin xem được |
+| Trường | Không | |
+| Hạng mục | Có | `singing` hoặc `dance` (cũng nhận Hát / Nhảy) |
+| Vòng thi | Không | `preliminary` hoặc `final` (để trống = sơ loại) |
+| Bảng thi | Có | `A` (Tiểu học), `B` (THCS), `C` (THPT) |
+| Link Google Drive | Không | Google Drive hoặc YouTube |
 
 Mỗi lần nhập tối đa 500 dòng. File phải là CSV UTF-8; Excel có thể mở và lưu dưới định dạng CSV UTF-8. Bản này chưa đọc trực tiếp định dạng `.xlsx`.
 
