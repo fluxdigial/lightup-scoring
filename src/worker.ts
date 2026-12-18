@@ -163,7 +163,7 @@ app.get('/api/entries', requireRole('any'), async c => {
     FROM entries e JOIN categories c ON c.id=e.category_id JOIN rounds r ON r.id=e.round_id
     LEFT JOIN assignments a ON a.entry_id=e.id AND a.judge_id=?
     LEFT JOIN submissions s ON s.entry_id=e.id AND s.judge_id=?
-    WHERE e.status='active' AND e.deleted_at IS NULL AND e.round_id=? ORDER BY e.entry_code`).bind(u.id, u.id, activeRound).all<any>();
+    WHERE e.status='active' AND e.deleted_at IS NULL AND e.round_id=? AND a.id IS NOT NULL ORDER BY e.entry_code`).bind(u.id, u.id, activeRound).all<any>();
   const hide = ({ penalty, source_entry_id, representative_phone, representative_email, ...rest }: any) => ({ ...rest, can_score: Number(rest.assigned) === 1 && Number(rest.round_locked) !== 1 });
   return c.json(result.results.map(hide));
 });
@@ -192,7 +192,7 @@ app.get('/api/entries/:id/criteria', requireRole('any'), async c => {
       c.env.DB.prepare("SELECT value FROM app_settings WHERE key='active_round'").first<any>()
     ]);
     assigned = !!a; activeRound = mode?.value === 'final' ? 'final' : 'preliminary';
-    if (!assigned && e.round_id !== activeRound) return fail(c, 'Bạn không có quyền xem tiết mục ngoài vòng thi đang được kích hoạt.', 403);
+    if (!assigned) return fail(c, 'Bạn chưa được phân công tiết mục này.', 403);
   }
   const [criteria, submission] = await Promise.all([
     c.env.DB.prepare('SELECT * FROM criteria WHERE category_id=? AND round_id=? ORDER BY sort_order').bind(e.category_id, e.round_id).all(),
@@ -225,6 +225,11 @@ const normEntryType = (value: unknown): string => {
   if (/^(ca nhan|individual|solo)$/.test(v)) return 'individual';
   throw new Error('Hình thức dự thi chỉ nhận “Cá nhân” hoặc “Nhóm”.');
 };
+const dbFail = (err: any, fallback: string) => {
+  const m = String(err?.message || '');
+  if (/no such column/i.test(m) && /entry_type/i.test(m)) return 'Database chưa được cập nhật: cần chạy migration 0011_entry_type.sql (npm run db:remote cho Cloudflare, npm run db:local cho máy local) rồi thử lại.';
+  return m ? `${fallback} (${m.replace(/^D1_ERROR:\s*/i, '').slice(0, 200)})` : fallback;
+};
 const isInputError = (err: any) => INPUT_ERRORS.some(k => String(err?.message || '').includes(k));
 async function validateEntry(db: D1Database, b: any) {
   const entryCode = String(b.entryCode || '').trim().toUpperCase();
@@ -237,7 +242,7 @@ async function validateEntry(db: D1Database, b: any) {
   const representativeEmail = String(b.representativeEmail || '').trim().toLowerCase();
   const entryType = normEntryType(b.entryType);
   if (representativeEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(representativeEmail)) throw new Error('Email người đại diện không hợp lệ.');
-  if (!entryCode || !title || !contestantName || !['singing', 'dance'].includes(categoryId) || !['preliminary', 'final'].includes(roundId)) throw new Error('Thiếu hoặc sai thông tin bắt buộc.');
+  if (!entryCode || !contestantName || !['singing', 'dance'].includes(categoryId) || !['preliminary', 'final'].includes(roundId)) throw new Error('Thiếu hoặc sai thông tin bắt buộc.');
   if (videoUrl === null) throw new Error('Link video phải là đường dẫn Google Drive hoặc YouTube hợp lệ.');
   const board = normBoard(b.board, b.level);
   if (!BOARDS.includes(board)) throw new Error('Chưa xác định được bảng thi. Hãy chọn Bảng A (Tiểu học), B (THCS) hoặc C (THPT).');
@@ -253,7 +258,7 @@ app.post('/api/entries', requireRole('admin'), async c => {
       .bind(id, e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0, e.representativePhone, e.representativeEmail, e.entryType).run();
     await audit(c.env.DB, current(c)!.id, 'create_entry', 'entry', id, { entryCode: e.entryCode });
     return c.json({ id, ok: true }, 201);
-  } catch (err: any) { return fail(c, isInputError(err) ? err.message : 'Không thể lưu. Kiểm tra mã tiết mục có bị trùng không.'); }
+  } catch (err: any) { return fail(c, isInputError(err) ? err.message : dbFail(err, 'Không thể lưu. Kiểm tra mã tiết mục có bị trùng không.')); }
 });
 app.put('/api/entries/:id', requireRole('admin'), async c => {
   const b = await c.req.json<any>();
@@ -267,7 +272,7 @@ app.put('/api/entries/:id', requireRole('admin'), async c => {
       .bind(e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? Number(existing.penalty || 0), b.status === 'withdrawn' ? 'withdrawn' : 'active', e.representativePhone, e.representativeEmail, e.entryType, c.req.param('id')).run();
     await audit(c.env.DB, current(c)!.id, 'update_entry', 'entry', c.req.param('id'), { entryCode: e.entryCode });
     return c.json({ ok: true });
-  } catch (err: any) { return fail(c, isInputError(err) ? err.message : 'Không thể cập nhật tiết mục.'); }
+  } catch (err: any) { return fail(c, isInputError(err) ? err.message : dbFail(err, 'Không thể cập nhật tiết mục.')); }
 });
 // ───── Xóa mềm (Thùng rác): tiết mục biến mất khỏi mọi danh sách, nhưng phiếu chấm và điểm vẫn được giữ nguyên ─────
 const idList = (v: unknown): string[] => (Array.isArray(v) ? Array.from(new Set(v.map(String))) : []);
@@ -342,18 +347,29 @@ app.post('/api/entries/purge', requireRole('admin'), async c => {
 app.post('/api/entries/import', requireRole('admin'), async c => {
   const b = await c.req.json<any>();
   if (!Array.isArray(b.entries) || b.entries.length < 1 || b.entries.length > 500) return fail(c, 'Mỗi lần nhập từ 1 đến 500 tiết mục.');
-  const validated: any[] = [];
-  try { for (const item of b.entries) validated.push(await validateEntry(c.env.DB, item)); }
-  catch (err: any) { return fail(c, `Dữ liệu nhập không hợp lệ: ${err.message}`); }
-  const codes = new Set<string>();
-  for (const e of validated) { if (codes.has(e.entryCode)) return fail(c, `Mã tiết mục trùng trong file: ${e.entryCode}`); codes.add(e.entryCode); }
-  try {
-    const statements = validated.map(e => c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty,representative_phone,representative_email,entry_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-      .bind(uid(), e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0, e.representativePhone, e.representativeEmail, e.entryType));
-    await c.env.DB.batch(statements);
-    await audit(c.env.DB, current(c)!.id, 'import_entries', 'entries', 'bulk', { count: validated.length });
-    return c.json({ ok: true, imported: validated.length }, 201);
-  } catch { return fail(c, 'Không nhập được dữ liệu. Có thể mã tiết mục đã tồn tại trong hệ thống; chưa nhập phần dữ liệu nào nếu giao dịch bị lỗi.'); }
+  // Quy chế nhập: kiểm tra từng dòng độc lập. Dòng thiếu/sai dữ liệu bắt buộc bị bỏ qua, các dòng hợp lệ vẫn được nhập.
+  const skipped: { line: number; code: string; reason: string }[] = [];
+  const valid: any[] = [];
+  const existing = new Set<string>(((await c.env.DB.prepare('SELECT entry_code FROM entries').all<any>()).results as any[]).map(x => String(x.entry_code).toUpperCase()));
+  const seen = new Set<string>();
+  for (const item of b.entries) {
+    const line = Number(item?.line) || 0; const code = String(item?.entryCode || '').trim();
+    try {
+      const e = await validateEntry(c.env.DB, item);
+      if (seen.has(e.entryCode)) skipped.push({ line, code, reason: 'mã tiết mục bị trùng trong file' });
+      else if (existing.has(e.entryCode)) skipped.push({ line, code, reason: 'mã tiết mục đã tồn tại trong hệ thống' });
+      else { seen.add(e.entryCode); valid.push(e); }
+    } catch (err: any) { skipped.push({ line, code, reason: String(err?.message || 'dữ liệu không hợp lệ').replace(/\.$/, '') }); }
+  }
+  if (valid.length) {
+    try {
+      const statements = valid.map(e => c.env.DB.prepare('INSERT INTO entries(id,entry_code,title,contestant_name,school,category_id,round_id,level,video_url,board,penalty,representative_phone,representative_email,entry_type) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .bind(uid(), e.entryCode, e.title, e.contestantName, e.school, e.categoryId, e.roundId, e.level, e.videoUrl, e.board, e.penalty ?? 0, e.representativePhone, e.representativeEmail, e.entryType));
+      await c.env.DB.batch(statements);
+    } catch (err: any) { return fail(c, dbFail(err, 'Không nhập được dữ liệu. Chưa nhập dòng nào.')); }
+  }
+  await audit(c.env.DB, current(c)!.id, 'import_entries', 'entries', 'bulk', { count: valid.length, skipped: skipped.length });
+  return c.json({ ok: true, imported: valid.length, skipped }, 201);
 });
 app.post('/api/users/judges', requireRole('admin'), async c => {
   const b = await c.req.json<any>(); const username = String(b.username || '').trim().toLowerCase(); const displayName = String(b.displayName || '').trim(); const password = String(b.password || '');
@@ -551,7 +567,7 @@ app.get('/api/ranking', requireRole('admin'), async c => {
     const penalty = Number(e.penalty || 0); const raw = mean === null ? null : round2(mean);
     return { ...e, penalty, assigned_count: assignedCount, submitted_count: submittedCount, trimmed: mine.length - used.length,
       raw_average: raw, average_score: raw === null ? null : round2(raw - penalty), tiebreak: tb.slice(0, e.category_id === 'dance' ? 3 : 2),
-      required_judges: e.round_id === 'final' ? 4 : 3, official: submittedCount >= (e.round_id === 'final' ? 4 : 3), rank: null, tie: false, tie_group_key: null, manually_resolved: false };
+      required_judges: e.round_id === 'final' ? 5 : 3, official: submittedCount >= (e.round_id === 'final' ? 5 : 3), rank: null, tie: false, tie_group_key: null, manually_resolved: false };
   });
   // Thể lệ III.5.3: bằng điểm thì xét lần lượt tiêu chí phân định (Hát: phát âm, nhạc cảm; Nhảy: kỹ thuật, cảm nhạc, sáng tạo).
   const baseCmp = (a: any, b: any) => { const d = Number(b.average_score) - Number(a.average_score); if (d) return d; for (let i = 0; i < a.tiebreak.length; i++) { const t = Number(b.tiebreak[i] || 0) - Number(a.tiebreak[i] || 0); if (t) return t; } return 0; };
@@ -621,7 +637,7 @@ app.get('/api/audit', requireRole('admin'), async c => {
     switch (a.action) {
       case 'create_entry': return `Thêm tiết mục mới ${entryText(a.target_id)}.`;
       case 'update_entry': return `Cập nhật thông tin tiết mục ${entryText(a.target_id)}.`;
-      case 'import_entries': return `Nhập ${d.count ?? 0} tiết mục từ file CSV.`;
+      case 'import_entries': return `Nhập ${d.count ?? 0} tiết mục từ file CSV${d.skipped ? ` (bỏ qua ${d.skipped} dòng lỗi)` : ''}.`;
       case 'create_judge': return `Tạo tài khoản giám khảo ${d.displayName || ''} (tên đăng nhập: ${d.username || ''}).`;
       case 'promote_entries': return `Đưa ${d.count ?? 0} tiết mục vào vòng chung kết (chưa phân công giám khảo).`;
       case 'update_judge': return `Cập nhật tài khoản giám khảo ${d.displayName || userText(a.target_id)} (tên đăng nhập: ${d.username || ''})${d.passwordReset ? ', có đặt lại mật khẩu' : ''}.`;

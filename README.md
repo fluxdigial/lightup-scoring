@@ -109,7 +109,7 @@ Trong Admin → Thí sinh → Tải mẫu. Mẫu CSV có các cột:
 | Cột | Bắt buộc | Giá trị |
 |---|---|---|
 | Mã tiết mục | Có | Không trùng nhau |
-| Tên tiết mục | Có | |
+| Tên tiết mục | Không | Thiếu vẫn nhập, được báo để bổ sung |
 | Hình thức dự thi | Không | `Cá nhân` hoặc `Nhóm` (để trống = Cá nhân) |
 | Tên thí sinh/nhóm | Có | Tên cá nhân hoặc tên nhóm |
 | SĐT người đại diện | Không | Chỉ admin xem được |
@@ -119,6 +119,12 @@ Trong Admin → Thí sinh → Tải mẫu. Mẫu CSV có các cột:
 | Vòng thi | Không | `preliminary` hoặc `final` (để trống = sơ loại) |
 | Bảng thi | Có | `A` (Tiểu học), `B` (THCS), `C` (THPT) |
 | Link Google Drive | Không | Google Drive hoặc YouTube |
+
+**Quy chế nhập:** mỗi dòng được kiểm tra độc lập. Dòng thiếu hoặc sai dữ liệu sẽ bị **bỏ qua**, các dòng hợp lệ vẫn được nhập.
+
+- Dòng bị bỏ qua khi: thiếu Mã tiết mục, Tên thí sinh/nhóm, Hạng mục hoặc Bảng thi; mã bị trùng trong file hoặc đã có trong hệ thống; hoặc có điền nhưng sai Vòng thi, Hình thức dự thi, Email, Link video.
+- Thiếu Tên tiết mục, SĐT hoặc Email thì dòng **vẫn được nhập** nhưng được liệt kê trong mục “Đã nhập, cần bổ sung thông tin”. Trường và Link video có thể để trống, bổ sung sau.
+- Sau khi nhập, màn hình hiện kết quả: số tiết mục đã nhập, danh sách dòng bị bỏ qua kèm số dòng trong file và lý do. Nút **Tải các dòng bị bỏ qua** xuất file CSV chứa đúng các dòng lỗi (kèm cột lý do) để sửa rồi nhập lại.
 
 Mỗi lần nhập tối đa 500 dòng. File phải là CSV UTF-8; Excel có thể mở và lưu dưới định dạng CSV UTF-8. Bản này chưa đọc trực tiếp định dạng `.xlsx`.
 
@@ -133,7 +139,8 @@ Link video chỉ chấp nhận host `drive.google.com` hoặc `docs.google.com`.
 - Nộp phiếu là thao tác khóa; Admin mở lại phải ghi lý do. Bản điểm trước đó được lưu trong audit log trước khi giám khảo nộp lại.
 - Không cho đổi hạng mục/vòng thi khi đã có phiếu chấm.
 - Không lưu video, không upload video lên Cloudflare; chỉ lưu URL.
-- Bảng xếp hạng chỉ coi là chính thức khi tất cả giám khảo được phân công đã nộp.
+- Bảng xếp hạng chỉ coi là chính thức khi đủ phiếu: 3 phiếu ở vòng Sơ loại, 5 phiếu ở vòng Chung kết (từ 5 phiếu trở lên bỏ 1 phiếu cao nhất và 1 phiếu thấp nhất).
+- Giám khảo chỉ thấy và chấm các tiết mục được Admin phân công trong vòng thi đang kích hoạt.
 
 ## Kiểm thử trước khi dùng thật
 

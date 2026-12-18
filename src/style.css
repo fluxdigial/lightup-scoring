@@ -173,6 +173,8 @@ td { padding: 14px 16px; border-bottom: 1px solid #eef0f5; vertical-align: middl
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: #fafbfd; }
 td b { font-weight: 700; }
+td.contact-cell { min-width: 200px; }
+td.contact-cell small { word-break: break-all; }
 td small { display: block; color: var(--muted); margin-top: 3px; font-size: 12px; }
 .num { text-align: right; }
 .score-num { font-weight: 800; font-size: 15px; color: var(--navy); white-space: nowrap; }
