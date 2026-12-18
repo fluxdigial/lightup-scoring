@@ -471,7 +471,7 @@ app.post('/api/submissions/:entryId', requireRole('judge'), async c => {
   const maxMap = new Map<string, number>(); for (const x of criteria.results as any[]) maxMap.set(String(x.id), Number(x.max_score)); const seen = new Set<string>(); let total = 0;
   for (const item of b.scores) {
     const id = String(item.criterionId || ''); const score = Number(item.score); const max = maxMap.get(id);
-    if (max === undefined || seen.has(id) || !Number.isFinite(score) || score < 0 || score > max) return fail(c, 'Có điểm không hợp lệ. Hãy kiểm tra lại từng tiêu chí.');
+    if (max === undefined || seen.has(id) || !Number.isInteger(score) || score < 0 || score > max) return fail(c, 'Có điểm không hợp lệ. Hãy kiểm tra lại từng tiêu chí.');
     seen.add(id); total += score;
   }
   if (seen.size !== criteria.results.length) return fail(c, 'Vui lòng chấm đủ tất cả tiêu chí.');
